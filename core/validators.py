@@ -15,75 +15,79 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
+from .province_analyzer import rgb_to_int
+
 
 # ---------- 연결 컴포넌트 분석 (One-pixel + Exclave) ----------
 
-def _find_connected_components(arr: np.ndarray) -> dict:
-    """provinces.bmp의 모든 픽셀에 대해 (RGB, component_id, size) 정보를 계산.
+def _union_find_runs(arr: np.ndarray):
+    """스캔라인 수평 런(Run-Length) 기반 4-방향 연결 컴포넌트 분석.
 
-    같은 RGB여도 4-방향으로 연결되지 않으면 다른 컴포넌트.
-    한 번의 BFS 통과로 one-pixel 검사와 exclave 검사를 모두 처리할 수 있도록
-    풍부한 정보를 반환한다.
-
-    반환: {
-      "labels": (H, W) int32 — 각 픽셀의 컴포넌트 ID (0부터)
-      "components": [
-          {"id": cid, "rgb": (r,g,b), "size": N, "anyXY": (x,y)},
-          ...
-      ]
-    }
+    1,153만 픽셀 파이썬 BFS 대신 약 45만 개의 수평 런에 대해 투-포인터 병합을 수행한다.
     """
-    from collections import deque
-
-    if arr.ndim != 3 or arr.shape[2] != 3:
-        return {"labels": None, "components": []}
-
     h, w = arr.shape[:2]
-    labels = np.full((h, w), -1, dtype=np.int32)
-    components: list[dict] = []
-    next_id = 0
+    packed = rgb_to_int(arr)
 
-    # 픽셀 단위 BFS — 큰 맵에선 비싸지만 5632×2048도 NumPy 없이 1~3초.
-    # 효율 위해 RGB 비교는 packed int 기반.
-    packed = (
-        arr[..., 0].astype(np.int32) << 16
-        | arr[..., 1].astype(np.int32) << 8
-        | arr[..., 2].astype(np.int32)
-    )
+    starts = np.ones((h, w), dtype=bool)
+    if w > 1:
+        starts[:, 1:] = packed[:, 1:] != packed[:, :-1]
+    offsets = np.flatnonzero(starts)
+    n_runs = int(offsets.size)
+    if n_runs == 0:
+        return None
 
-    for y0 in range(h):
-        for x0 in range(w):
-            if labels[y0, x0] != -1:
-                continue
-            target_packed = int(packed[y0, x0])
-            cid = next_id
-            next_id += 1
-            q: deque[tuple[int, int]] = deque()
-            q.append((x0, y0))
-            labels[y0, x0] = cid
-            size = 0
-            sample_x, sample_y = x0, y0
-            while q:
-                x, y = q.popleft()
-                size += 1
-                for nx, ny in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
-                    if 0 <= nx < w and 0 <= ny < h:
-                        if labels[ny, nx] == -1 and int(packed[ny, nx]) == target_packed:
-                            labels[ny, nx] = cid
-                            q.append((nx, ny))
-            rgb = (
-                (target_packed >> 16) & 0xFF,
-                (target_packed >> 8) & 0xFF,
-                target_packed & 0xFF,
-            )
-            components.append({
-                "id": cid,
-                "rgb": rgb,
-                "size": size,
-                "anyXY": (sample_x, sample_y),
-            })
+    lengths_np = np.diff(np.append(offsets, h * w))
+    rows_np, cols_np = np.divmod(offsets, w)
+    end_cols_np = cols_np + lengths_np
+    colors_np = packed.ravel()[offsets]
+    row_first = np.searchsorted(rows_np, np.arange(h + 1)).tolist()
 
-    return {"labels": labels, "components": components}
+    cols = cols_np.tolist()
+    ends = end_cols_np.tolist()
+    colors = colors_np.tolist()
+    comp_size = lengths_np.tolist()
+    parent = list(range(n_runs))
+
+    for y in range(h - 1):
+        i = row_first[y]
+        r1 = row_first[y + 1]
+        j = r1
+        r2 = row_first[y + 2]
+        while i < r1 and j < r2:
+            if colors[i] == colors[j]:
+                # Path-halving find + union
+                ra = i
+                while parent[ra] != ra:
+                    parent[ra] = parent[parent[ra]]
+                    ra = parent[ra]
+                rb = j
+                while parent[rb] != rb:
+                    parent[rb] = parent[parent[rb]]
+                    rb = parent[rb]
+                if ra != rb:
+                    if ra < rb:
+                        parent[rb] = ra
+                        comp_size[ra] += comp_size[rb]
+                    else:
+                        parent[ra] = rb
+                        comp_size[rb] += comp_size[ra]
+            ei = ends[i]
+            ej = ends[j]
+            if ei < ej:
+                i += 1
+            elif ej < ei:
+                j += 1
+            else:
+                i += 1
+                j += 1
+
+    # Flatten all parents to canonical roots in a single forward pass (since root <= idx)
+    for idx in range(n_runs):
+        p = parent[idx]
+        if p != idx:
+            parent[idx] = parent[p]
+
+    return rows_np.tolist(), cols, ends, colors, parent, comp_size
 
 
 def find_one_pixel_provinces(
@@ -92,23 +96,42 @@ def find_one_pixel_provinces(
 ) -> list[tuple[int, int, tuple[int, int, int]]]:
     """크기 1짜리 connected component를 모두 찾는다.
 
-    이전 버전은 '같은 RGB의 전체 픽셀 수가 1'만 잡았는데,
-    같은 RGB에 큰 영역이 따로 있고 떨어진 외톨이 1픽셀이 있는 경우를 놓쳤다.
-    개선: connected component 단위로 size==1을 검출 → 떨어진 외톨이 모두 잡힘.
+    4-방향 이웃 중 같은 RGB가 단 하나도 없는 고립 픽셀과 동치이므로,
+    전체 BFS 없이 벡터 비교 한 번으로 검출한다.
 
     반환: [(x, y, (r, g, b)), ...]
     """
-    info = _find_connected_components(arr)
-    components = info["components"]
-    results: list[tuple[int, int, tuple[int, int, int]]] = []
-    for c in components:
-        if c["size"] != 1:
-            continue
-        x, y = c["anyXY"]
-        results.append((int(x), int(y), tuple(int(v) for v in c["rgb"])))
-        if len(results) >= max_results:
-            break
-    return results
+    if arr.ndim != 3 or arr.shape[2] != 3 or max_results <= 0:
+        return []
+    h, w = arr.shape[:2]
+    if h == 0 or w == 0:
+        return []
+
+    packed = rgb_to_int(arr)
+    isolated = np.ones((h, w), dtype=bool)
+    if w > 1:
+        same_h = packed[:, :-1] == packed[:, 1:]
+        isolated[:, :-1] &= ~same_h
+        isolated[:, 1:] &= ~same_h
+    if h > 1:
+        same_v = packed[:-1, :] == packed[1:, :]
+        isolated[:-1, :] &= ~same_v
+        isolated[1:, :] &= ~same_v
+
+    ys, xs = np.where(isolated)
+    if xs.size == 0:
+        return []
+    if xs.size > max_results:
+        xs = xs[:max_results]
+        ys = ys[:max_results]
+
+    rgbs = arr[ys, xs].tolist()
+    xs_l = xs.tolist()
+    ys_l = ys.tolist()
+    return [
+        (xs_l[i], ys_l[i], (rgbs[i][0], rgbs[i][1], rgbs[i][2]))
+        for i in range(len(xs_l))
+    ]
 
 
 def find_exclaves(
@@ -119,57 +142,74 @@ def find_exclaves(
 
     같은 RGB가 분리된 2개 이상의 connected component로 존재하면,
     그 RGB의 가장 큰 컴포넌트만 본체로 두고 나머지를 모두 월경지로 본다.
-    (size==1인 경우는 one-pixel 검사가 별도로 처리하므로 여기선 size>=2만 포함하는게
-    아니라, 동일 RGB의 두 컴포넌트가 1픽셀짜리라도 함께 보고. 클라이언트가 필터링)
-
-    반환: [
-      {
-        "rgb": (r,g,b),
-        "size": N,
-        "pixels": [[x, y], ...],   # 컴포넌트의 모든 픽셀 (max_results 까지 잘림)
-      },
-      ...
-    ]
     """
-    info = _find_connected_components(arr)
-    labels: np.ndarray = info["labels"]
-    components: list[dict] = info["components"]
-    if labels is None:
+    if arr.ndim != 3 or arr.shape[2] != 3 or max_results <= 0:
+        return []
+    run_info = _union_find_runs(arr)
+    if run_info is None:
+        return []
+    rows, cols, ends, colors, parent, comp_size = run_info
+    n_runs = len(parent)
+
+    # 각 색상(0 = (0,0,0) 제외)별 고유 루트 컴포넌트 수집 (행 스캔 순서 보존)
+    roots_by_color: dict[int, list[int]] = {}
+    for idx in range(n_runs):
+        if parent[idx] != idx:
+            continue
+        col_int = colors[idx]
+        if col_int == 0:
+            continue
+        bucket = roots_by_color.get(col_int)
+        if bucket is None:
+            roots_by_color[col_int] = [idx]
+        else:
+            bucket.append(idx)
+
+    # 2개 이상의 컴포넌트로 나뉜 색상의 비-최대 루트만 월경지 대상
+    ordered_exclaves: list[tuple[int, int]] = []  # (color_int, root_id)
+    exclave_root_set: set[int] = set()
+    for col_int, rlist in roots_by_color.items():
+        if len(rlist) < 2:
+            continue
+        rlist_sorted = sorted(rlist, key=lambda r: comp_size[r], reverse=True)
+        for ex_root in rlist_sorted[1:]:
+            ordered_exclaves.append((col_int, ex_root))
+            exclave_root_set.add(ex_root)
+
+    if not exclave_root_set:
         return []
 
-    # RGB별로 컴포넌트 그룹핑
-    by_rgb: dict[tuple[int, int, int], list[dict]] = {}
-    for c in components:
-        rgb = tuple(int(v) for v in c["rgb"])
-        # (0,0,0)은 invalid 슬롯 → 보통 영역 외 검정. 무시
-        if rgb == (0, 0, 0):
-            continue
-        by_rgb.setdefault(rgb, []).append(c)
+    # 월경지 루트에 속하는 런만 역인덱싱 (전체 맵 재스캔 제거)
+    runs_of_root: dict[int, list[int]] = {r: [] for r in exclave_root_set}
+    for idx in range(n_runs):
+        rt = parent[idx]
+        if rt in exclave_root_set:
+            runs_of_root[rt].append(idx)
 
     results: list[dict] = []
     total_pixels = 0
-    for rgb, comps in by_rgb.items():
-        if len(comps) < 2:
-            continue
-        # 가장 큰 컴포넌트는 본체 → 나머지를 exclave로 마킹
-        comps_sorted = sorted(comps, key=lambda c: c["size"], reverse=True)
-        for ex in comps_sorted[1:]:
-            cid = ex["id"]
-            # 이 컴포넌트의 모든 픽셀 좌표 추출
-            ys_e, xs_e = np.where(labels == cid)
-            pixels = []
-            for k in range(len(xs_e)):
-                pixels.append([int(xs_e[k]), int(ys_e[k])])
-                total_pixels += 1
-                if total_pixels >= max_results:
-                    break
-            results.append({
-                "rgb": list(rgb),
-                "size": int(ex["size"]),
-                "pixels": pixels,
-            })
-            if total_pixels >= max_results:
-                return results
+    for col_int, ex_root in ordered_exclaves:
+        rgb = [(col_int >> 16) & 0xFF, (col_int >> 8) & 0xFF, col_int & 0xFF]
+        pixels: list[list[int]] = []
+        for r_idx in runs_of_root[ex_root]:
+            ry = rows[r_idx]
+            c0 = cols[r_idx]
+            c1 = ends[r_idx]
+            remaining = max_results - total_pixels
+            span_len = c1 - c0
+            if span_len >= remaining:
+                pixels.extend([x, ry] for x in range(c0, c0 + remaining))
+                total_pixels += remaining
+                break
+            pixels.extend([x, ry] for x in range(c0, c1))
+            total_pixels += span_len
+        results.append({
+            "rgb": rgb,
+            "size": comp_size[ex_root],
+            "pixels": pixels,
+        })
+        if total_pixels >= max_results:
+            return results
 
     return results
 
