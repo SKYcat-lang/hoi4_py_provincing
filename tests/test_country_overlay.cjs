@@ -90,11 +90,11 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
     ['#country-colors-note', {}],
   ]);
   const map = makeMap();
-  const canvas = {style: {}, addEventListener() {}}, fillCanvas = {style: {}};
+  const canvas = {style: {}, addEventListener() {}};
   let worker, uploads = 0, draws = 0;
   const requests = [];
   const environment = vm.createContext({
-    map, canvas, fillCanvas,
+    map, canvas,
     document: {querySelector: selector => elements.get(selector)},
     window: {requestAnimationFrame() {return 1;}},
     Worker: class {constructor() {worker = this;} postMessage(request) {requests.push(request);}},
@@ -104,7 +104,7 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
     },
   });
   vm.runInContext(readFileSync(path.join(__dirname, '../web/country-overlay.js'), 'utf8'), environment);
-  const overlay = vm.runInContext('new CountryOverlay(canvas, fillCanvas, () => map)', environment);
+  const overlay = vm.runInContext('new CountryOverlay(canvas, () => map, () => {})', environment);
   overlay.render();
   overlay.render();
   assert.equal(requests.length, 1);
@@ -126,4 +126,36 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
   elements.get('#layer-country-border-toggle').checked = false;
   overlay.render();
   assert.equal(canvas.style.display, 'none');
+});
+
+test('country palette is a base image; live edits override cached colors without changing identity pixels', () => {
+  const map = makeMap();
+  const original = map.pixelBuf.slice();
+  const toggle = {checked: true};
+  let worker, refreshed = 0;
+  const environment = vm.createContext({map,
+    document: {querySelector: () => toggle},
+    window: {requestAnimationFrame() {return 1;}},
+    ImageData: class {constructor(width, height) {this.data = new Uint8ClampedArray(width * height * 4);}},
+    Worker: class {constructor() {worker = this;} postMessage() {}},
+    canvas: {style: {}, addEventListener() {}}, refresh: () => refreshed++,
+  });
+  vm.runInContext(readFileSync(path.join(__dirname, '../web/country-overlay.js'), 'utf8'), environment);
+  const overlay = vm.runInContext('new CountryOverlay(canvas, () => map, refresh)', environment);
+  overlay.requestData(map, false, true);
+  const data = build(map);
+  worker.onmessage({data: {...data, borderSegments: null, revision: 0, sourcePixels: original.slice()}});
+  assert.equal(refreshed, 1);
+  let drawn;
+  const context = {putImageData(image) {drawn = Array.from(image.data);}};
+  overlay.drawProvinceBase(context, {data: map.pixelBuf});
+  assert.deepEqual(drawn.slice(0, 4), [20, 80, 240, 255]);
+  assert.deepEqual(map.pixelBuf, original);
+  map.pixelBuf.set([99, 100, 101, 255]); // Live brush stroke before the worker is invalidated.
+  overlay.drawProvinceBase(context, {data: map.pixelBuf});
+  assert.deepEqual(drawn.slice(0, 4), [99, 100, 101, 255]);
+  assert.deepEqual(drawn.slice(4, 8), [20, 80, 240, 255]);
+  toggle.checked = false;
+  overlay.drawProvinceBase(context, {data: map.pixelBuf});
+  assert.deepEqual(drawn, Array.from(map.pixelBuf));
 });

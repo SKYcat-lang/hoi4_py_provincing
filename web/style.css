@@ -411,7 +411,19 @@ input[type="range"] {
   stroke-dasharray: 6 4;
   pointer-events: none;
 }
+#supply-svg .supply-rail-level {
+  font: bold 10px sans-serif;
+  text-anchor: middle;
+  dominant-baseline: central;
+  stroke: #151820;
+  stroke-width: 3px;
+  paint-order: stroke;
+  pointer-events: all;
+  cursor: pointer;
+}
 #supply-svg .supply-hub {
+  pointer-events: all;
+  cursor: pointer;
   fill: #68e488;
   stroke: #102a18;
   stroke-width: 2;
@@ -481,7 +493,7 @@ input[type="range"] {
 .country-border-color {
   background: #ffff00;
 }
-#country-fill-canvas, #province-id-colors-canvas, #impassable-overlay-canvas {
+#province-id-colors-canvas, #impassable-overlay-canvas {
   position: absolute;
   top: 0;
   left: 0;
@@ -638,6 +650,23 @@ input[type="range"] {
 }
 
 /* SVG 마커 레이어 — 캔버스 transform과 무관, 화면 좌표 기준 */
+#victory-point-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 29;
+}
+#victory-points-feedback {
+  display: block;
+  max-width: 260px;
+  font-size: 11px;
+  color: var(--text-muted, #aab4c0);
+  overflow-wrap: anywhere;
+}
+#victory-points-feedback:not(:empty) { margin: 4px 0 8px; }
+#victory-points-folder { margin-left: auto; font-size: 11px; }
 #marker-svg {
   position: absolute;
   top: 0;
@@ -1389,7 +1418,6 @@ input[type="range"] {
   }
 }
 .supply-tool-row,
-.supply-tool-switch,
 .supply-mode-controls {
   display: flex;
   align-items: center;
@@ -1398,15 +1426,6 @@ input[type="range"] {
 }
 .supply-tool-row {
   justify-content: center;
-}
-.supply-tool-switch {
-  padding-right: 10px;
-  border-right: 1px solid var(--bg-3);
-}
-.supply-tool-switch button.active {
-  color: #111;
-  background: var(--accent);
-  border-color: var(--accent);
 }
 .supply-mode-controls strong {
   color: var(--accent);

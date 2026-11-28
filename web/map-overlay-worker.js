@@ -11,6 +11,10 @@ self.onmessage = ({ data: request }) => {
     const transfers = [];
     if (data.fillPixels) transfers.push(data.fillPixels.buffer);
     if (data.borderSegments) transfers.push(data.borderSegments.buffer);
+    if (request.kind === 'country' && data.fillPixels) {
+      data.sourcePixels = request.map.pixelBuf;
+      transfers.push(data.sourcePixels.buffer);
+    }
     self.postMessage({ revision: request.revision, ...data }, transfers);
   } catch (error) {
     self.postMessage({ revision: request.revision, error: error.message });

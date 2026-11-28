@@ -103,10 +103,9 @@ const state = {
   supplyCentroids: null,
   supplyTemporaryPoints: new Map(),
   supplyRailDraft: [],
-  supplyTool: 'hub',
-  supplyRailDragging: false,
-  supplyLastDragX: -1,
-  supplyLastDragY: -1,
+  supplyRailAnchor: null,
+  supplyRightRailIndex: null,
+  supplyRenderedZoom: null,
   supplyEditingRailIndex: null,
   supplyWarnings: [],
   supplyWarningsLoaded: false,
@@ -172,10 +171,18 @@ supportLassoCtx.imageSmoothingEnabled = false;
 
 const provinceBorderCanvas = $('#province-border-canvas');
 const countryOverlay = new CountryOverlay(
-  $('#country-overlay-canvas'), $('#country-fill-canvas'), () => state,
+  $('#country-overlay-canvas'), () => state, refreshMapBase,
 );
 const provinceIdOverlay = new ProvinceIdOverlay($('#province-id-colors-canvas'), () => state);
 const impassableOverlay = new ImpassableOverlay($('#impassable-overlay-canvas'), () => state);
+const victoryPointOverlay = new VictoryPointOverlay({
+  canvas: $('#victory-point-overlay-canvas'), toggle: $('#layer-victory-points-toggle'),
+  folderButton: $('#victory-points-folder'), feedback: $('#victory-points-feedback'),
+  viewport: $('#canvas-area'), getMapState: () => state, report: setStatus,
+  load: pickFolder => pickFolder
+    ? window.pywebview.api.pick_victory_point_game_root()
+    : window.pywebview.api.load_victory_points(),
+});
 const provinceSearch = new ProvinceSearch({
   form: $('#province-search-form'), input: $('#province-search-input'),
   clearButton: $('#province-search-clear'), marker: $('#province-search-marker'),
@@ -607,9 +614,7 @@ async function ensureSupplyCentroids() {
   }
   renderSupplyOverlay();
   if (readout && state.mode === 'supply' && state.supplyRailDraft.length === 0) {
-    readout.textContent = state.supplyTool === 'hub'
-      ? '좌클릭으로 허브 추가 · Shift+좌클릭으로 허브 삭제'
-      : '맵을 좌클릭 드래그해 철도 작성 · 기존 철도 선을 클릭하면 편집';
+    readout.textContent = '좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1';
   }
   return state.supplyCentroids;
 }
@@ -682,23 +687,6 @@ function paintSupplySelectionSeeds(seeds) {
   state.supplySelectionKey = state.supplyRailDraft.join(',');
 }
 
-function setSupplyTool(tool) {
-  if (tool !== 'hub' && tool !== 'rail') return;
-  state.supplyTool = tool;
-  $('#btn-supply-tool-hub').classList.toggle('active', tool === 'hub');
-  $('#btn-supply-tool-rail').classList.toggle('active', tool === 'rail');
-  $('#supply-hub-controls').hidden = tool !== 'hub';
-  $('#supply-rail-controls').hidden = tool !== 'rail';
-  if (tool === 'hub') {
-    cancelSupplyRailway(false);
-    $('#supply-edit-readout').textContent =
-      '좌클릭으로 허브 추가 · Shift+좌클릭으로 허브 삭제';
-  } else {
-    $('#supply-edit-readout').textContent =
-      '맵을 좌클릭 드래그해 철도 작성 · 기존 철도 선을 클릭하면 편집';
-  }
-}
-
 function refreshSupplyRailList() {
   const select = $('#supply-rail-list');
   if (!select) return;
@@ -728,24 +716,9 @@ function renderSupplyOverlay() {
   const ns = 'http://www.w3.org/2000/svg';
   refreshSupplyRailList();
   const selectedIndex = state.supplyEditingRailIndex;
-  state.railways.forEach((railway, index) => {
-    const points = railway.provinces
-      .map(supplyPointForProvince)
-      .filter(Boolean);
-    if (points.length < 2) return;
-    const polyline = document.createElementNS(ns, 'polyline');
-    polyline.setAttribute('points', points.map(point => point.join(',')).join(' '));
-    polyline.setAttribute('class', 'supply-rail');
-    polyline.style.stroke = index === selectedIndex ? '#ffffff' : '#ffb52e';
-    polyline.setAttribute('stroke-width', String(1.5 + Number(railway.level) * 0.6));
-    polyline.addEventListener('mousedown', event => {
-      if (event.button !== 0 || state.mode !== 'supply') return;
-      event.preventDefault();
-      event.stopPropagation();
-      beginSupplyRailEdit(index);
-    });
-    supplySvg.appendChild(polyline);
-  });
+  renderRailwayDisplay(supplySvg, state.railways, supplyPointForProvince,
+    Math.max(state.zoom, 0.05), selectedIndex, handleSupplyRailPointer);
+  state.supplyRenderedZoom = state.zoom;
   if (state.supplyRailDraft.length > 0) {
     const points = state.supplyRailDraft
       .map(supplyPointForProvince)
@@ -762,9 +735,23 @@ function renderSupplyOverlay() {
     if (!point) continue;
     const circle = document.createElementNS(ns, 'circle');
     circle.setAttribute('class', 'supply-hub');
+    circle.dataset.provinceId = String(node.province);
     circle.setAttribute('cx', String(point[0]));
     circle.setAttribute('cy', String(point[1]));
     circle.setAttribute('r', String(6 / Math.max(state.zoom, 0.05)));
+    circle.addEventListener('mousedown', event => {
+      if (state.mode !== 'supply') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.button === 0 && event.shiftKey) {
+        handleSupplyHubClick(Math.floor(point[0]), Math.floor(point[1]), true, node.province);
+      } else {
+        onMouseDown(event);
+      }
+    });
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = `보급허브 ${node.province} · Shift+좌클릭 삭제`;
+    circle.appendChild(title);
     supplySvg.appendChild(circle);
   }
   renderSupplyWarnings(ns);
@@ -882,9 +869,8 @@ async function refreshSupplyWarnings() {
   }
 }
 
-async function handleSupplyHubClick(x, y, remove = false) {
-  if (state.supplyMutationBusy) return;
-  const provinceId = provinceIdAtPixel(x, y);
+async function handleSupplyHubClick(x, y, remove = false, provinceId = provinceIdAtPixel(x, y)) {
+  if (state.supplyMutationBusy || state.historyBusy) return;
   if (provinceId === null) return;
   const index = state.supplyNodes.findIndex(node => node.province === provinceId);
   if (remove) {
@@ -947,8 +933,78 @@ function appendSupplyRailProvince(x, y) {
   renderSupplyOverlay();
 }
 
+function handleSupplyRailClick(x, y) {
+  if (state.supplyMutationBusy || state.historyBusy) return;
+  const provinceId = provinceIdAtPixel(x, y);
+  if (provinceId === null) return;
+  const rgb = state.provinceRgbById.get(provinceId);
+  const colorKey = rgb?.join(',');
+  if (!rgb || state.seaRgbSet.has(colorKey) || state.lakeRgbSet.has(colorKey) ||
+      !state.assignments.has(provinceId)) {
+    setStatus('철도는 스테이트에 할당된 육지 프로빈스에서 연결하세요.');
+    return;
+  }
+  const previousPosition = state.supplyRailDraft.indexOf(provinceId);
+  if (previousPosition >= 0) {
+    state.supplyRailDraft = state.supplyRailDraft.slice(0, previousPosition + 1);
+    renderSupplyOverlay();
+  } else if (state.supplyRailDraft.length) {
+    const start = state.supplyRailAnchor || supplyPointForProvince(state.supplyRailDraft.at(-1));
+    if (!start) {setStatus('경로 시작 위치를 계산 중입니다. 잠시 후 다시 클릭하세요.'); return;}
+    if (!appendSupplyRailLine(Math.floor(start[0]), Math.floor(start[1]), x, y)) return;
+  } else {
+    appendSupplyRailProvince(x, y);
+  }
+  state.supplyRailAnchor = [x, y];
+  $('#supply-edit-readout').textContent = `${state.supplyRailDraft.length}개 프로빈스 · 다음 지점을 클릭하거나 적용`;
+}
+
+function handleSupplyRailPointer(event, index) {
+  if (state.mode !== 'supply' || ![0, 2].includes(event.button)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.button === 0) {
+    if (event.shiftKey) deleteSupplyRailway(index);
+    else changeSupplyRailLevel(index, 1);
+  } else {
+    onMouseDown(event);
+    if (event.button === 2) state.supplyRightRailIndex = index;
+  }
+}
+
+async function changeSupplyRailLevel(index, delta) {
+  if (state.supplyMutationBusy || state.historyBusy) return;
+  const current = state.railways[index];
+  if (!current) return;
+  const level = Math.max(1, Math.min(5, current.level + delta));
+  if (level === current.level) {setStatus(`철도 레벨은 1~5입니다. 현재 Lv.${level}`); return;}
+  const before = {level: current.level, provinces: [...current.provinces]};
+  const beforeWarnings = state.supplyWarnings.filter(warning => isRailSupplyWarning(warning) && warning.index === index);
+  state.supplyMutationBusy = true;
+  try {
+    const result = await window.pywebview.api.upsert_supply_railway(index, {...before, level});
+    if (!result?.ok || !result.valid) throw new Error(result?.error || supplyIssueLabel(result?.issues?.[0]));
+    const after = {level: result.railway.level, provinces: [...result.railway.provinces]};
+    state.railways[index] = after;
+    setSupplyRailWarnings(index, result.warnings || []);
+    state.undoStack.push({kind: 'supply_rail_edit', index, before, after,
+      beforeWarnings, afterWarnings: result.warnings || []});
+    state.redoStack = [];
+    if (state.supplyEditingRailIndex === index) $('#supply-rail-level').value = String(level);
+    updateUndoButtons();
+    renderSupplyOverlay();
+    $('#supply-edit-readout').textContent = `철도 ${index + 1} · Lv.${before.level} → Lv.${level}`;
+    setStatus(`철도 ${index + 1} 레벨 변경: ${level}`);
+  } catch (error) {
+    setStatus(`철도 레벨 변경 실패: ${error.message || error}`);
+  } finally {
+    state.supplyMutationBusy = false;
+  }
+}
+
 function appendSupplyRailLine(x0, y0, x1, y1) {
   const previousLength = state.supplyRailDraft.length;
+  const nextDraft = [...state.supplyRailDraft];
   const selectionSeeds = [];
   const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
   const dy = Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
@@ -957,9 +1013,16 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
   let safety = dx + dy + 2;
   while (safety-- > 0) {
     const provinceId = provinceIdAtPixel(x, y);
-    if (provinceId !== null && !state.supplyRailDraft.includes(provinceId)) {
-      state.supplyRailDraft.push(provinceId);
-      state.supplyTemporaryPoints.set(provinceId, [x, y]);
+    const rgb = state.provinceRgbById.get(provinceId);
+    if (!rgb || state.seaRgbSet.has(rgb.join(',')) || state.lakeRgbSet.has(rgb.join(',')) ||
+        !state.assignments.has(provinceId)) {
+      setStatus('연결 구간이 바다·미등록·미할당 프로빈스를 지납니다. 다른 지점을 선택하세요.');
+      return false;
+    }
+    const existing = nextDraft.indexOf(provinceId);
+    if (existing >= 0 && existing !== nextDraft.length - 1) nextDraft.splice(existing + 1);
+    if (nextDraft.at(-1) !== provinceId) {
+      nextDraft.push(provinceId);
       selectionSeeds.push([x, y]);
     }
     if (x === x1 && y === y1) break;
@@ -973,42 +1036,48 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
       steppedY += 1;
     }
   }
-  if (state.supplyRailDraft.length !== previousLength) {
-    paintSupplySelectionSeeds(selectionSeeds);
+  state.supplyRailDraft = nextDraft;
+  for (const [seedX, seedY] of selectionSeeds) {
+    state.supplyTemporaryPoints.set(provinceIdAtPixel(seedX, seedY), [seedX, seedY]);
+  }
+  if (nextDraft.length !== previousLength || selectionSeeds.length) {
     $('#supply-edit-readout').textContent =
       `${state.supplyEditingRailIndex === null ? '새 철도' : `철도 ${state.supplyEditingRailIndex + 1} 편집`} · ` +
       `${state.supplyRailDraft.length}개 프로빈스 선택`;
     renderSupplyOverlay();
   }
+  return true;
 }
 
 function beginSupplyRailEdit(index) {
+  if (state.supplyMutationBusy || state.historyBusy) return;
   const railway = state.railways[index];
   if (!railway) return;
-  setSupplyTool('rail');
   state.supplyEditingRailIndex = index;
   state.supplyRailDraft = [...railway.provinces];
+  state.supplyRailAnchor = null;
   $('#supply-rail-level').value = String(railway.level);
   $('#supply-rail-list').value = String(index);
   $('#supply-edit-readout').textContent =
-    `철도 ${index + 1} 편집 중 · 경로 위 지점부터 드래그하면 뒤 구간 교체 · 적용으로 확정`;
+    `철도 ${index + 1} 편집 중 · 경로의 프로빈스를 클릭해 뒤 구간을 줄이거나 새 지점으로 연장 · 적용으로 확정`;
   renderSupplyOverlay();
 }
 
 function cancelSupplyRailway(announce = true) {
-  state.supplyRailDragging = false;
+  if (state.supplyMutationBusy || state.historyBusy) return;
+  state.supplyRailAnchor = null;
   state.supplyRailDraft = [];
   state.supplyEditingRailIndex = null;
   renderSupplyOverlay();
   if (announce) {
-    $('#supply-edit-readout').textContent = '철도 편집 취소 · 드래그해 새 경로 작성';
+    $('#supply-edit-readout').textContent = '철도 편집 취소 · 좌클릭으로 새 경로 작성';
   }
 }
 
 async function finishSupplyRailway() {
-  if (state.supplyMutationBusy) return;
+  if (state.supplyMutationBusy || state.historyBusy) return;
   if (state.supplyRailDraft.length < 2) {
-    setStatus('철도 경로는 인접한 프로빈스 2개 이상을 드래그해야 합니다.');
+    setStatus('철도 경로는 인접한 프로빈스 2개 이상을 클릭하여 연결하세요.');
     return;
   }
   const draft = [...state.supplyRailDraft];
@@ -1068,7 +1137,7 @@ async function finishSupplyRailway() {
   const warningText = result.warnings?.length
     ? ` · 확인할 구간 ${result.warnings.length}개를 빨간 !로 표시`
     : '';
-  $('#supply-edit-readout').textContent = `철도 적용 완료${warningText} · 드래그해 새 경로 작성`;
+  $('#supply-edit-readout').textContent = `철도 적용 완료${warningText} · 좌클릭으로 새 경로 작성`;
   setStatus(`철도 ${editingIndex === null ? '생성' : '수정'} 완료${warningText}`);
 }
 
@@ -1077,6 +1146,11 @@ async function deleteSelectedSupplyRailway() {
   const index = state.supplyEditingRailIndex !== null
     ? state.supplyEditingRailIndex
     : selectedValue;
+  return deleteSupplyRailway(index);
+}
+
+async function deleteSupplyRailway(index) {
+  if (state.supplyMutationBusy || state.historyBusy) return;
   if (!Number.isInteger(index) || !state.railways[index]) return;
   const previous = cloneSupplyNetwork();
   const deletedRailway = {
@@ -1084,24 +1158,27 @@ async function deleteSelectedSupplyRailway() {
     provinces: [...state.railways[index].provinces],
   };
   const previousDraft = [...state.supplyRailDraft];
+  const previousAnchor = state.supplyRailAnchor;
   const previousEditingIndex = state.supplyEditingRailIndex;
   state.railways.splice(index, 1);
   state.supplyEditingRailIndex = null;
   state.supplyRailDraft = [];
-  state.supplyRailDragging = false;
+  state.supplyRailAnchor = null;
   renderSupplyOverlay();
   $('#supply-edit-readout').textContent = `철도 ${index + 1} 삭제 중…`;
-
+  state.supplyMutationBusy = true;
   let result;
   try {
     result = await window.pywebview.api.delete_supply_railway(index);
   } catch (error) {
     result = { ok: false, error: String(error) };
   }
+  state.supplyMutationBusy = false;
   if (!result || !result.ok) {
     state.supplyNodes = previous.nodes;
     state.railways = previous.railways;
     state.supplyRailDraft = previousDraft;
+    state.supplyRailAnchor = previousAnchor;
     state.supplyEditingRailIndex = previousEditingIndex;
     renderSupplyOverlay();
     setStatus(`철도 삭제 실패: ${result?.error || 'unknown'}`);
@@ -1148,6 +1225,10 @@ function applyTransform() {
   supplySvg.querySelectorAll('.supply-hub').forEach(circle => {
     circle.setAttribute('r', String(6 / state.zoom));
   });
+  if (state.mode === 'supply' && state.supplyRenderedZoom !== state.zoom) {
+    updateRailwayDisplayZoom(supplySvg, Math.max(state.zoom, 0.05));
+    state.supplyRenderedZoom = state.zoom;
+  }
   supplySvg.querySelectorAll('.supply-warning-icon circle').forEach(circle => {
     circle.setAttribute('r', String(8 / state.zoom));
   });
@@ -1170,6 +1251,7 @@ function applyTransform() {
   // SVG 마커는 transform과 별개로 화면 좌표로 다시 계산
   renderMarkers();
   provinceSearch.render();
+  victoryPointOverlay.schedule();
 }
 
 function screenToPixel(clientX, clientY) {
@@ -1470,7 +1552,20 @@ function paintRiverOrthogonalLine(x0, y0, x1, y1) {
 function flushCanvas() {
   // 변경된 영역만 다시 그릴 수도 있지만, 5632×2048은 transform과 함께 전체
   // putImageData도 빠른 편이라(약 30ms) 일단 단순화한다.
-  ctx.putImageData(state.imageData, 0, 0);
+  countryOverlay.drawProvinceBase(ctx, state.imageData);
+}
+
+function refreshMapBase() {
+  if (!state.loaded) return;
+  if (state.mode === 'state') {
+    ensureStateImageData();
+    ctx.putImageData(state.stateImageData, 0, 0);
+  } else if (state.mode === 'region') {
+    ensureRegionImageData();
+    ctx.putImageData(state.regionImageData, 0, 0);
+  } else {
+    flushCanvas();
+  }
 }
 
 function flushTerrainCanvas() {
@@ -3159,6 +3254,7 @@ function setMode(name) {
     state.tool = 'brush';
   }
   state.mode = name;
+  victoryPointOverlay.schedule();
   $('#tab-buildings').classList.toggle('active', name === 'buildings');
   buildingEditor.setActive(name === 'buildings');
   syncPaintToolButtons();
@@ -3269,40 +3365,40 @@ function setMode(name) {
       canvas.style.cursor = 'pointer';
       updateSelectedRegionLabel();
     } else if (name === 'move') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = 'pointer';
       renderProvinceMoveSelection();
     } else if (name === 'split') {
       // 분할 모드는 프로빈스 BMP를 그대로 보여줌 (편집은 브러시 안 함)
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'adjacency') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'terrain') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'lasso' ? 'crosshair' : 'crosshair');
       updateTerrainPaletteLabel();
     } else if (name === 'heightmap') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'coast' ? 'pointer' : 'crosshair');
       updateHeightmapBrushReadout();
     } else if (name === 'rivers') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     } else if (name === 'supply') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = 'pointer';
       ensureSupplyCentroids();
       renderSupplyOverlay();
       refreshSupplyWarnings();
     } else if (name === 'reference') {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = 'default';
     } else {
-      ctx.putImageData(state.imageData, 0, 0);
+      flushCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     }
   }
@@ -4724,21 +4820,10 @@ function onMouseDown(e) {
       return;
     }
     if (state.mode === 'supply') {
-      if (state.supplyTool === 'hub') {
-        handleSupplyHubClick(x, y, e.shiftKey);
+      if (e.shiftKey) {
+        handleSupplyHubClick(x, y, true);
       } else {
-        const provinceId = provinceIdAtPixel(x, y);
-        if (state.supplyEditingRailIndex !== null && provinceId !== null) {
-          const existingPosition = state.supplyRailDraft.indexOf(provinceId);
-          if (existingPosition >= 0) {
-            state.supplyRailDraft = state.supplyRailDraft.slice(0, existingPosition + 1);
-            renderSupplyOverlay();
-          }
-        }
-        state.supplyRailDragging = true;
-        state.supplyLastDragX = x;
-        state.supplyLastDragY = y;
-        appendSupplyRailProvince(x, y);
+        handleSupplyRailClick(x, y);
       }
       return;
     }
@@ -4793,6 +4878,7 @@ function onMouseDown(e) {
     paintPixel(x, y);
     flushCanvas();
   } else if (e.button === 2) {
+    state.supplyRightRailIndex = null;
     // 우클릭: 시작 시점에는 아직 스포이드인지 팬인지 모른다.
     state.rightDown = true;
     state.rightDragMoved = false;
@@ -4871,23 +4957,12 @@ function onMouseMove(e) {
       const provinceId = provinceIdAtPixel(px, py);
       $('#cursor-info').textContent = provinceId === null
         ? `(${px}, ${py})  등록되지 않은 프로빈스`
-        : `(${px}, ${py})  프로빈스 ${provinceId} · ${state.supplyTool === 'hub' ? '허브' : '철도'} 도구`;
+        : `(${px}, ${py})  프로빈스 ${provinceId} · 보급망 편집`;
     } else {
       $('#cursor-info').textContent = `(${px}, ${py})  RGB(${r}, ${g}, ${b})`;
     }
   } else {
     $('#cursor-info').textContent = '-';
-  }
-
-  if (state.mode === 'supply' && state.supplyRailDragging) {
-    if (px >= 0 && py >= 0 && px < state.width && py < state.height) {
-      appendSupplyRailLine(
-        state.supplyLastDragX, state.supplyLastDragY, px, py,
-      );
-      state.supplyLastDragX = px;
-      state.supplyLastDragY = py;
-    }
-    return;
   }
 
   if (state.brushDown && px >= 0 && py >= 0 && px < state.width && py < state.height) {
@@ -4926,13 +5001,6 @@ async function onMouseUp(e) {
 
   if (e.button === 0 && state.provinceMoveDrag) {
     await finishProvinceMoveDrag();
-    return;
-  }
-
-  if (e.button === 0 && state.supplyRailDragging) {
-    state.supplyRailDragging = false;
-    $('#supply-edit-readout').textContent =
-      `${state.supplyRailDraft.length}개 프로빈스 선택 · 적용 또는 취소`;
     return;
   }
 
@@ -5039,6 +5107,8 @@ async function onMouseUp(e) {
     }
   } else if (e.button === 2 && state.rightDown) {
     state.rightDown = false;
+    const railwayIndex = state.supplyRightRailIndex;
+    state.supplyRightRailIndex = null;
     if (!state.rightDragMoved) {
       // 인접 모드: 짧은 우클릭 = 선택 취소
       if (state.mode === 'adjacency') {
@@ -5049,6 +5119,11 @@ async function onMouseUp(e) {
       }
       // 짧은 우클릭 → 스포이드 (다른 모드)
       const [x, y] = screenToPixel(e.clientX, e.clientY);
+      if (state.mode === 'supply') {
+        if (railwayIndex !== null) await changeSupplyRailLevel(railwayIndex, -1);
+        else await handleSupplyHubClick(x, y);
+        return;
+      }
       if (state.mode === 'move') {
         deselectProvinceForMove(x, y);
         return;
@@ -5293,7 +5368,7 @@ function updateProvinceCountLabel(count) {
 
 // ---------- Undo/Redo ----------
 async function undo() {
-  if (state.historyBusy || buildingEditor.busy) return;
+  if (state.historyBusy || state.supplyMutationBusy || buildingEditor.busy) return;
   if (state.supportLassoDrawing || state.supportLassoDrag ||
       state.supportLassoSelectedPixels.length) clearSupportLasso();
   const stroke = state.undoStack.pop();
@@ -5485,7 +5560,7 @@ async function undo() {
 }
 
 async function redo() {
-  if (state.historyBusy || buildingEditor.busy) return;
+  if (state.historyBusy || state.supplyMutationBusy || buildingEditor.busy) return;
   if (state.supportLassoDrawing || state.supportLassoDrag ||
       state.supportLassoSelectedPixels.length) clearSupportLasso();
   const stroke = state.redoStack.pop();
@@ -5745,6 +5820,7 @@ async function onOpenClick() {
 
 async function applyLoadedMap(result) {
   buildingEditor.reset();
+  victoryPointOverlay.reset();
   provinceSearch.clear();
   state.loaded = false;
   impassableOverlay.invalidate();
@@ -5778,8 +5854,8 @@ async function applyLoadedMap(result) {
   state.supplyCentroids = null;
   state.supplyTemporaryPoints = new Map();
   state.supplyRailDraft = [];
-  state.supplyTool = 'hub';
-  state.supplyRailDragging = false;
+  state.supplyRailAnchor = null;
+  state.supplyRightRailIndex = null;
   state.supplyEditingRailIndex = null;
   state.supplyWarnings = [];
   state.supplyWarningsLoaded = false;
@@ -5981,7 +6057,6 @@ async function applyLoadedMap(result) {
   ctx.drawImage(img, 0, 0);
   state.imageData = ctx.getImageData(0, 0, state.width, state.height);
   state.pixelBuf = state.imageData.data;
-  setSupplyTool('hub');
   renderSupplyOverlay();
 
   // 초기 줌: 캔버스 영역에 맞게 fit
@@ -5995,6 +6070,7 @@ async function applyLoadedMap(result) {
 
   $('#welcome').classList.add('hidden');
   state.loaded = true;
+  victoryPointOverlay.mapLoaded();
   setMode('province');
   state.undoStack = [];
   state.redoStack = [];
@@ -6604,8 +6680,6 @@ window.addEventListener('pywebviewready', () => {
     setStatus(`강 도구: ${label}`);
   });
   $('#btn-river-validate').addEventListener('click', runRiverTopologyValidation);
-  $('#btn-supply-tool-hub').addEventListener('click', () => setSupplyTool('hub'));
-  $('#btn-supply-tool-rail').addEventListener('click', () => setSupplyTool('rail'));
   $('#btn-supply-rail-finish').addEventListener('click', finishSupplyRailway);
   $('#btn-supply-rail-cancel').addEventListener('click', () => cancelSupplyRailway());
   $('#btn-supply-rail-delete').addEventListener('click', deleteSelectedSupplyRailway);
@@ -6692,6 +6766,7 @@ window.addEventListener('pywebviewready', () => {
   });
   $('#layer-country-colors-toggle').addEventListener('change', () => {
     $('#country-colors-note').hidden = true;
+    refreshMapBase();
     countryOverlay.schedule();
   });
   $('#layer-country-border-width').addEventListener('input', event => {
@@ -6813,6 +6888,7 @@ window.addEventListener('pywebviewready', () => {
   window.addEventListener('mousemove', onMouseMove);
   window.addEventListener('mouseup', onMouseUp);
   canvas.addEventListener('contextmenu', onContextMenu);
+  supplySvg.addEventListener('contextmenu', event => event.preventDefault());
   $('#canvas-area').addEventListener('wheel', onWheel, { passive: false });
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', () => {

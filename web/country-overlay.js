@@ -1,10 +1,13 @@
 'use strict';
 
 class CountryOverlay {
-  constructor(canvas, fillCanvas, getMapState) {
+  constructor(canvas, getMapState, refreshBase) {
     this.canvas = canvas;
-    this.fillCanvas = fillCanvas;
     this.getMapState = getMapState;
+    this.refreshBase = refreshBase;
+    this.fillPixels = null;
+    this.sourcePixels = null;
+    this.displayImage = null;
     this.revision = 0;
     this.borderRevision = -1;
     this.fillRevision = -1;
@@ -29,13 +32,28 @@ class CountryOverlay {
 
   invalidate() { this.revision++; }
 
+  drawProvinceBase(context, imageData) {
+    if (!document.querySelector('#layer-country-colors-toggle').checked || this.fillRevision !== this.revision) {
+      context.putImageData(imageData, 0, 0);
+      return;
+    }
+    // Compose the base display, never the identity pixels used for picking/saving.
+    // Edits made since the worker snapshot take precedence immediately, even mid-stroke.
+    const currentPixels = new Uint32Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.length / 4);
+    const displayPixels = new Uint32Array(this.displayImage.data.buffer);
+    for (let pixel = 0; pixel < currentPixels.length; pixel++) {
+      displayPixels[pixel] = currentPixels[pixel] === this.sourcePixels[pixel] && this.fillPixels[pixel]
+        ? this.fillPixels[pixel] : currentPixels[pixel];
+    }
+    context.putImageData(this.displayImage, 0, 0);
+  }
+
   schedule() {
     const map = this.getMapState();
     const borders = document.querySelector('#layer-country-border-toggle').checked;
     const colors = document.querySelector('#layer-country-colors-toggle').checked;
     if (!map.loaded || (!borders && !colors)) {
       this.canvas.style.display = 'none';
-      this.fillCanvas.style.display = 'none';
       return;
     }
     if (this.frame) return;
@@ -61,13 +79,12 @@ class CountryOverlay {
             this.borderRevision = data.revision;
           }
           if (data.fillPixels) {
-            this.fillCanvas.width = current.width;
-            this.fillCanvas.height = current.height;
-            this.fillCanvas.getContext('2d').putImageData(
-              new ImageData(data.fillPixels, current.width, current.height), 0, 0,
-            );
+            this.fillPixels = new Uint32Array(data.fillPixels.buffer);
+            this.sourcePixels = new Uint32Array(data.sourcePixels.buffer);
+            this.displayImage = new ImageData(current.width, current.height);
             this.missingColors = data.missingColors;
             this.fillRevision = data.revision;
+            this.refreshBase();
           }
           this.schedule();
         } catch (error) { this.fail(error.message); }
@@ -88,7 +105,6 @@ class CountryOverlay {
     const borders = document.querySelector('#layer-country-border-toggle').checked;
     const colors = document.querySelector('#layer-country-colors-toggle').checked;
     this.canvas.style.display = 'none';
-    this.fillCanvas.style.display = 'none';
     if ((!borders && !colors) || !map.loaded || !map.pixelBuf) return;
     const note = document.querySelector('#country-colors-note');
     try {
@@ -101,10 +117,6 @@ class CountryOverlay {
       note.textContent = this.pending ? '국가 레이어 계산 중…' :
         `색상 미정의 ${this.missingColors.length}개 국가: 원래 지도 유지`;
       note.title = this.pending ? '' : `common/countries/colors.txt: ${this.missingColors.join(', ')}`;
-      if (colors && !needColors) {
-        this.fillCanvas.style.display = 'block';
-        this.fillCanvas.style.transform = `translate(${map.panX}px, ${map.panY}px) scale(${map.zoom})`;
-      }
       if (borders && !needBorders) {
         this.canvas.style.display = 'block';
         this.renderer.render(map, Number(document.querySelector('#layer-country-border-width').value) || 3.5);
@@ -119,7 +131,7 @@ class CountryOverlay {
     document.querySelector('#layer-country-border-toggle').checked = false;
     document.querySelector('#layer-country-colors-toggle').checked = false;
     this.canvas.style.display = 'none';
-    this.fillCanvas.style.display = 'none';
+    this.refreshBase();
     const note = document.querySelector('#country-colors-note');
     note.hidden = false;
     note.textContent = `국가 레이어 표시 실패: ${message}`;

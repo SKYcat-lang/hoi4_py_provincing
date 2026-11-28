@@ -17,6 +17,8 @@ from core.color_pool import ColorPool
 from core.building_api import BuildingApi
 from core.country_colors import load_country_colors
 from core.province_locator import locate_province
+from core.victory_points import load_vanilla_victory_points
+from core.building_definitions import discover_game_root
 from core.definitions import (
     MapPaths,
     Province,
@@ -165,6 +167,7 @@ class Api(BuildingApi):
     def __init__(self) -> None:
         self._building_editor = None
         self._building_game_root = ''
+        self._victory_point_game_root = ''
         self.paths: Optional[MapPaths] = None
         self.provinces_arr: Optional[np.ndarray] = None
         # disk_provinces_arr: 마지막 로드/저장 시점의 BMP 스냅샷.
@@ -202,6 +205,31 @@ class Api(BuildingApi):
         self._lock = threading.Lock()
 
     # -------- 파일 다이얼로그 ----------
+
+    def load_victory_points(self, game_root: str = '') -> dict:
+        with self._lock:
+            try:
+                if self.provinces_arr is None:
+                    raise ValueError('먼저 맵을 불러오세요.')
+                root = (game_root or self._victory_point_game_root
+                        or self._building_game_root or discover_game_root())
+                if not root:
+                    raise ValueError('바닐라 게임 폴더를 찾지 못했습니다. 폴더 선택 버튼을 사용하세요.')
+                height, width = self.provinces_arr.shape[:2]
+                result = load_vanilla_victory_points(root, (width, height))
+                self._victory_point_game_root = root
+                return result
+            except Exception as error:
+                return {'ok': False, 'error': str(error)}
+
+    def pick_victory_point_game_root(self) -> dict:
+        try:
+            result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+            if not result:
+                return {'ok': False, 'cancelled': True}
+            return self.load_victory_points(result[0])
+        except Exception as error:
+            return {'ok': False, 'error': str(error)}
 
     def pick_map_folder(self) -> dict:
         """폴더 선택 다이얼로그를 띄운다."""

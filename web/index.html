@@ -443,7 +443,6 @@
       <canvas id="heightmap-layer-canvas"></canvas>
       <canvas id="terrain-layer-canvas"></canvas>
       <canvas id="rivers-layer-canvas"></canvas>
-      <canvas id="country-fill-canvas" aria-hidden="true"></canvas>
       <canvas id="province-id-colors-canvas" aria-hidden="true"></canvas>
       <canvas id="impassable-overlay-canvas" aria-hidden="true"></canvas>
       <canvas id="supply-selection-canvas"></canvas>
@@ -465,6 +464,7 @@
     <!-- 줌/팬과 무관한 마커 레이어 (화면 픽셀 기준 크기 고정) -->
     <svg id="marker-svg" xmlns="http://www.w3.org/2000/svg"></svg>
     <div id="province-search-marker" hidden></div>
+    <canvas id="victory-point-overlay-canvas" aria-hidden="true" hidden></canvas>
     <!-- 인접 연결 모드 임시 마커/선 레이어 -->
     <svg id="adj-svg" xmlns="http://www.w3.org/2000/svg"></svg>
 
@@ -480,6 +480,16 @@
         <button id="layer-panel-toggle" class="layer-panel-toggle" title="패널 접기">−</button>
       </div>
       <div class="layer-panel-body" id="layer-panel-body">
+        <div class="victory-point-layer">
+          <div class="layer-row">
+            <label class="toggle" title="바닐라 초기 승점을 원래 프로빈스 위치에 ○ 숫자로 표시합니다.">
+              <input type="checkbox" id="layer-victory-points-toggle" />
+              <span>바닐라 승점</span>
+            </label>
+            <button id="victory-points-folder" title="바닐라 게임 폴더를 선택하여 다시 읽기">폴더 선택</button>
+          </div>
+          <span id="victory-points-feedback" role="status"></span>
+        </div>
         <div class="layer-row">
           <label class="toggle" title="통행 불가로 지정된 주에 사선 무늬를 표시합니다.">
             <input type="checkbox" id="layer-impassable-toggle" checked />
@@ -543,7 +553,7 @@
         <div class="layer-row">
           <label class="toggle" title="common/countries/colors.txt의 color로 해당 국가의 프로빈스 전체를 칠합니다.">
             <input type="checkbox" id="layer-country-colors-toggle" />
-            <span>국가 컬러</span>
+            <span>국가별 색칠하기</span>
           </label>
         </div>
         <span id="country-colors-note" class="rgb-text" hidden></span>
@@ -775,15 +785,7 @@
     <div id="supply-editor-bar" class="support-bottom-panel supply-editor-panel hidden"
          aria-hidden="true">
       <div class="supply-tool-row">
-        <div class="supply-tool-switch" role="group" aria-label="보급망 도구">
-          <button id="btn-supply-tool-hub" class="active" type="button">보급 허브</button>
-          <button id="btn-supply-tool-rail" type="button">철도 그리기·편집</button>
-        </div>
-        <div id="supply-hub-controls" class="supply-mode-controls">
-          <strong>좌클릭</strong><span>허브 추가</span>
-          <strong>Shift+좌클릭</strong><span>허브 삭제</span>
-        </div>
-        <div id="supply-rail-controls" class="supply-mode-controls" hidden>
+        <div id="supply-rail-controls" class="supply-mode-controls">
           <label for="supply-rail-level">레벨</label>
           <select id="supply-rail-level">
             <option value="1">1</option><option value="2">2</option>
@@ -797,7 +799,7 @@
         </div>
       </div>
       <div id="supply-edit-readout" class="support-panel-hint">
-        좌클릭으로 허브 추가 · Shift+좌클릭으로 허브 삭제
+        좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1
       </div>
     </div>
 
@@ -934,6 +936,8 @@
   <script src="country-border-renderer.js"></script>
   <script src="country-overlay.js"></script>
   <script src="province-search.js"></script>
+  <script src="victory-point-overlay.js"></script>
+  <script src="railway-display.js"></script>
   <script src="building-nudge.js"></script>
   <script src="building-gl.js"></script>
   <script src="building-camera.js"></script>
