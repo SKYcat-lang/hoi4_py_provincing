@@ -65,6 +65,7 @@ class StateInfo:
     province_ids: list[int] = field(default_factory=list)
     owner: str | None = None
     impassable: bool = False
+    victory_points: list[tuple[int, float]] = field(default_factory=list)
 
 
 @dataclass

@@ -116,6 +116,9 @@ const state = {
   activeStrokeKind: null,
   provinceBordersDirty: true,
   provinceBorderDirtyBounds: null,
+  provinceBorderRgb: [255, 255, 255],
+  stateBorderRgb: [56, 200, 255],
+  countryBorderRgb: [255, 255, 0],
   referenceLayers: [],
   nextReferenceLayerId: 1,
   selectedReferenceLayerId: null,
@@ -177,11 +180,12 @@ const provinceIdOverlay = new ProvinceIdOverlay($('#province-id-colors-canvas'),
 const impassableOverlay = new ImpassableOverlay($('#impassable-overlay-canvas'), () => state);
 const victoryPointOverlay = new VictoryPointOverlay({
   canvas: $('#victory-point-overlay-canvas'), toggle: $('#layer-victory-points-toggle'),
+  sourceSelect: $('#victory-points-source'),
   folderButton: $('#victory-points-folder'), feedback: $('#victory-points-feedback'),
   viewport: $('#canvas-area'), getMapState: () => state, report: setStatus,
-  load: pickFolder => pickFolder
-    ? window.pywebview.api.pick_victory_point_game_root()
-    : window.pywebview.api.load_victory_points(),
+  load: (pickFolder, source) => pickFolder
+    ? window.pywebview.api.pick_victory_point_game_root(source)
+    : window.pywebview.api.load_victory_points('', source),
 });
 const provinceSearch = new ProvinceSearch({
   form: $('#province-search-form'), input: $('#province-search-input'),
@@ -376,8 +380,20 @@ function loadOverlayLayer(layerCanvas, layerCtx, dataUrl) {
 
 async function loadImageElement(dataUrl) {
   if (!dataUrl) return null;
+  if (typeof window.createImageBitmap === 'function' && typeof window.fetch === 'function') {
+    try {
+      const response = await fetch(dataUrl);
+      const blob = await response.blob();
+      return await createImageBitmap(blob, {
+        premultiplyAlpha: 'none',
+        colorSpaceConversion: 'none',
+      });
+    } catch (_err) {
+      // Fallback to HTMLImageElement below.
+    }
+  }
   const image = new Image();
-  image.decoding = 'sync';
+  image.decoding = 'async';
   await new Promise((resolve, reject) => {
     image.onload = resolve;
     image.onerror = reject;
@@ -386,28 +402,38 @@ async function loadImageElement(dataUrl) {
   return image;
 }
 
+function releaseDecodedImage(image) {
+  if (image && typeof image.close === 'function') {
+    try { image.close(); } catch (_err) {}
+  }
+}
+
 async function loadTerrainEditorData(colorDataUrl, indexDataUrl) {
   state.terrainImageData = null;
   state.terrainPixelBuf = null;
   state.terrainIndexBuf = null;
 
-  const colorImage = await loadImageElement(colorDataUrl);
+  const [colorImage, indexImage] = await Promise.all([
+    loadImageElement(colorDataUrl),
+    loadImageElement(indexDataUrl),
+  ]);
   if (colorImage) {
     terrainLayerCtx.clearRect(0, 0, terrainLayerCanvas.width, terrainLayerCanvas.height);
     terrainLayerCtx.drawImage(colorImage, 0, 0);
+    releaseDecodedImage(colorImage);
     state.terrainImageData = terrainLayerCtx.getImageData(
       0, 0, state.width, state.height,
     );
     state.terrainPixelBuf = state.terrainImageData.data;
   }
 
-  const indexImage = await loadImageElement(indexDataUrl);
   if (indexImage) {
     const indexCanvas = document.createElement('canvas');
     indexCanvas.width = state.width;
     indexCanvas.height = state.height;
     const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
     indexCtx.drawImage(indexImage, 0, 0);
+    releaseDecodedImage(indexImage);
     const rgba = indexCtx.getImageData(0, 0, state.width, state.height).data;
     const indices = new Uint8Array(state.width * state.height);
     for (let source = 0, target = 0; source < rgba.length; source += 4, target++) {
@@ -425,6 +451,7 @@ async function loadHeightmapEditorData(dataUrl) {
   if (!image) return;
   heightmapLayerCtx.clearRect(0, 0, state.width, state.height);
   heightmapLayerCtx.drawImage(image, 0, 0);
+  releaseDecodedImage(image);
   const imageData = heightmapLayerCtx.getImageData(0, 0, state.width, state.height);
   const values = new Uint8Array(state.width * state.height);
   for (let source = 0, target = 0; source < imageData.data.length; source += 4, target++) {
@@ -484,6 +511,7 @@ async function loadRiversEditorData(indexDataUrl, palette = []) {
   indexCanvas.height = state.height;
   const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
   indexCtx.drawImage(image, 0, 0);
+  releaseDecodedImage(image);
   const source = indexCtx.getImageData(0, 0, state.width, state.height).data;
   const indices = new Uint8Array(state.width * state.height);
   const imageData = riversLayerCtx.createImageData(state.width, state.height);
@@ -1694,6 +1722,8 @@ function initProvinceBorderRenderer() {
     uniform float u_state_line_width;
     uniform bool u_show_province;
     uniform bool u_show_state;
+    uniform vec3 u_province_color;
+    uniform vec3 u_state_color;
     out vec4 out_color;
 
     bool differs(ivec2 a, ivec2 b) {
@@ -1788,12 +1818,11 @@ function initProvinceBorderRenderer() {
       float state_alpha = u_show_state
         ? layerAlpha(map_point, physical_zoom, lod, u_state_line_width, true)
         : 0.0;
-      float alpha = max(province_alpha, state_alpha);
-      if (alpha <= 0.001) discard;
-      vec3 pink = vec3(1.0, 0.31, 0.64);
-      float pink_mix = state_alpha > 0.001 ? 1.0 : 0.0;
-      vec3 color = mix(vec3(1.0), pink, pink_mix);
-      out_color = vec4(color * alpha, alpha);
+      vec4 prov = vec4(u_province_color * province_alpha, province_alpha);
+      vec4 st = vec4(u_state_color * state_alpha, state_alpha);
+      vec4 combined = st + prov * (1.0 - st.a);
+      if (combined.a <= 0.001) discard;
+      out_color = combined;
     }
   `;
 
@@ -2066,6 +2095,20 @@ function renderProvinceBorders(renderer) {
   gl.uniform1i(
     gl.getUniformLocation(renderer.screenProgram, 'u_show_state'),
     $('#layer-state-border-toggle')?.checked ? 1 : 0,
+  );
+  const provColor = state.provinceBorderRgb || [255, 255, 255];
+  gl.uniform3f(
+    gl.getUniformLocation(renderer.screenProgram, 'u_province_color'),
+    provColor[0] / 255,
+    provColor[1] / 255,
+    provColor[2] / 255,
+  );
+  const stColor = state.stateBorderRgb || [56, 200, 255];
+  gl.uniform3f(
+    gl.getUniformLocation(renderer.screenProgram, 'u_state_color'),
+    stColor[0] / 255,
+    stColor[1] / 255,
+    stColor[2] / 255,
   );
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
@@ -3539,47 +3582,36 @@ function refreshProtectOverlay() {
   if (!state.loaded) return;
   if (!state.protectLakes && !state.protectSea) return;
 
-  // ImageData 한 번에 만들어 putImageData
+  // 24비트 RGB 비트셋 (2MB) — 문자열 키 생성·해시 없이 O(1) 조회
+  const bits = new Uint8Array(1 << 21);
+  let hasProtected = false;
+  function addKeySet(keySet) {
+    for (const k of keySet) {
+      const c1 = k.indexOf(',');
+      const c2 = k.indexOf(',', c1 + 1);
+      if (c1 < 0 || c2 < 0) continue;
+      const r = Number(k.slice(0, c1)) & 0xff;
+      const g = Number(k.slice(c1 + 1, c2)) & 0xff;
+      const b = Number(k.slice(c2 + 1)) & 0xff;
+      const packed = (r << 16) | (g << 8) | b;
+      bits[packed >> 3] |= 1 << (packed & 7);
+      hasProtected = true;
+    }
+  }
+  if (state.protectLakes) addKeySet(state.lakeRgbSet);
+  if (state.protectSea) addKeySet(state.seaRgbSet);
+  if (!hasProtected) return;
+
   const w = state.width, h = state.height;
   const out = protectCtx.createImageData(w, h);
   const dst = out.data;
   const src = state.pixelBuf;
-
-  // 어떤 RGB 키를 검정으로 표시할지 결정
-  const protectKeys = new Set();
-  if (state.protectLakes) {
-    for (const k of state.lakeRgbSet) protectKeys.add(k);
-  }
-  if (state.protectSea) {
-    for (const k of state.seaRgbSet) protectKeys.add(k);
-  }
-
-  if (protectKeys.size === 0) {
-    // 결과적으로 보호 RGB가 없으면 transparent 그대로
-    return;
-  }
-
-  // 캐시: packed RGB int → 검정 여부
-  const cache = new Map();
-  function isProtected(r, g, b) {
-    const key = (r << 16) | (g << 8) | b;
-    let v = cache.get(key);
-    if (v !== undefined) return v;
-    v = protectKeys.has(`${r},${g},${b}`);
-    cache.set(key, v);
-    return v;
-  }
-
-  const total = w * h;
-  for (let i = 0; i < total; i++) {
-    const si = i * 4;
-    if (isProtected(src[si], src[si + 1], src[si + 2])) {
-      dst[si] = 0;
-      dst[si + 1] = 0;
-      dst[si + 2] = 0;
-      dst[si + 3] = 255;  // 완전 불투명 검정
+  const byteLen = w * h * 4;
+  for (let si = 0; si < byteLen; si += 4) {
+    const packed = (src[si] << 16) | (src[si + 1] << 8) | src[si + 2];
+    if (bits[packed >> 3] & (1 << (packed & 7))) {
+      dst[si + 3] = 255; // createImageData는 이미 R=G=B=0 초기화 상태
     }
-    // 그 외는 dst 전부 0 (투명) — createImageData가 이미 0 초기화함
   }
   protectCtx.putImageData(out, 0, 0);
   state.protectOverlayDirty = false;
@@ -4223,7 +4255,8 @@ async function saveStateHistoryEditor() {
     await loadSelectedStateProperties();
     countryOverlay.invalidate();
     countryOverlay.schedule();
-    setStatus(`스테이트 ${stateId} 전체 코드 저장 완료 · 소유권·통행 불가 반영 · 기타 변경은 다시 로드 · UTF-8 BOM 없음`);
+    victoryPointOverlay.reloadIfActive();
+    setStatus(`스테이트 ${stateId} 전체 코드 저장 완료 · 소유권·통행 불가·승점 반영 · 기타 변경은 다시 로드 · UTF-8 BOM 없음`);
   } catch (error) {
     setStatus(`전체 코드 저장 실패: ${error && error.message ? error.message : error}`);
   } finally {
@@ -4716,6 +4749,7 @@ async function finishProvinceMoveDrag() {
     state.supplySelectionKey = '';
     flushCanvas();
     markProvinceBordersDirty(changes);
+    victoryPointOverlay.reloadIfActive();
   }
   renderProvinceMoveSelection();
   state.historyBusy = false;
@@ -5336,6 +5370,7 @@ async function deleteProvinceUnderCursor() {
   scanXcrossingsNear(changes.map(c => [c[0], c[1]]));
   // 카운터 갱신
   refreshProvinceCount();
+  victoryPointOverlay.reloadIfActive();
   const into = r.absorbedIntoProvinceId ?? '미배정';
   setStatus(`프로빈스 ID ${r.deletedProvinceId ?? '?'} → ID ${into}에 흡수됨 (${r.pixelCount}px)`);
 }
@@ -5944,19 +5979,19 @@ async function applyLoadedMap(result) {
   state.supplySelectionPixelBuf = state.supplySelectionImageData.data;
   state.supplySelectionKey = '';
 
-  // 레이어 BMP들을 비동기 로드 (실패해도 본체에 영향 없음)
-  try {
-    await loadHeightmapEditorData(result.heightmapImageDataUrl);
-  } catch (error) {
+  // 프로빈스 본체 + 보조 레이어 이미지들을 병렬 디코딩
+  const provincesImagePromise = loadImageElement(result.imageDataUrl);
+  const heightmapTask = loadHeightmapEditorData(result.heightmapImageDataUrl).catch(error => {
     console.warn('heightmap editor data load failed', error);
     state.heightmapEditable = false;
     state.heightmapImageData = null;
     state.heightmapPixelBuf = null;
     state.heightmapValueBuf = null;
-  }
-  try {
-    await loadRiversEditorData(result.riversIndexDataUrl, result.riversPalette || []);
-  } catch (error) {
+  });
+  const riversTask = loadRiversEditorData(
+    result.riversIndexDataUrl,
+    result.riversPalette || [],
+  ).catch(error => {
     console.warn('rivers editor data load failed', error);
     state.riversEditable = false;
     state.riversImageData = null;
@@ -5965,16 +6000,21 @@ async function applyLoadedMap(result) {
     state.riversFullPixelBuf = null;
     state.riversIndexBuf = null;
     loadOverlayLayer(riversLayerCanvas, riversLayerCtx, result.riversImageDataUrl);
-  }
-  try {
-    await loadTerrainEditorData(
-      result.terrainImageDataUrl,
-      result.terrainIndexDataUrl,
-    );
-  } catch (error) {
+  });
+  const terrainTask = loadTerrainEditorData(
+    result.terrainImageDataUrl,
+    result.terrainIndexDataUrl,
+  ).catch(error => {
     console.warn('terrain editor data load failed', error);
     state.terrainEditable = false;
-  }
+  });
+
+  const [provincesImage] = await Promise.all([
+    provincesImagePromise,
+    heightmapTask,
+    riversTask,
+    terrainTask,
+  ]);
   state.terrainEditable = Boolean(
     state.terrainEditable &&
     state.terrainImageData &&
@@ -6045,16 +6085,12 @@ async function applyLoadedMap(result) {
   renderSupplyOverlay();
   updateHeightmapBrushReadout();
 
-  // 이미지 로드 → ImageData로
-  const img = new Image();
-  img.decoding = 'sync';
-  await new Promise((resolve, reject) => {
-    img.onload = resolve;
-    img.onerror = reject;
-    img.src = result.imageDataUrl;
-  });
+  // 병렬 디코딩된 프로빈스 이미지 → ImageData 추출
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(img, 0, 0);
+  if (provincesImage) {
+    ctx.drawImage(provincesImage, 0, 0);
+    releaseDecodedImage(provincesImage);
+  }
   state.imageData = ctx.getImageData(0, 0, state.width, state.height);
   state.pixelBuf = state.imageData.data;
   renderSupplyOverlay();
@@ -6097,9 +6133,13 @@ async function applyLoadedMap(result) {
   updateSelectedStateLabel();
 
   setStatus(`로드 완료: ${result.provinceCount}개 프로빈스 / ${result.width}×${result.height} / 스테이트 ${state.states.length}개`);
-  // 카운터 초기 표시
-  updateProvinceCountLabel(result.provinceCount);
-  refreshProvinceCount();  // 더 정확한 라이브 카운트로 덮어쓰기
+  // 카운터 초기 표시 (백엔드 병렬 로드 시 이미 계산된 경우 추가 IPC 호출 생략)
+  if (typeof result.liveProvinceCount === 'number') {
+    updateProvinceCountLabel(result.liveProvinceCount);
+  } else {
+    updateProvinceCountLabel(result.provinceCount);
+    refreshProvinceCount();
+  }
 }
 
 // ---------- 자동 분할 ----------
@@ -6437,6 +6477,7 @@ async function onSaveConfirm() {
     state.stateImageDirty = true;
     state.regionImageDirty = true;
     markStateBordersDirty();
+    victoryPointOverlay.reloadIfActive();
     if (state.mode === 'state') {
       ensureStateImageData();
       ctx.putImageData(state.stateImageData, 0, 0);
@@ -6773,6 +6814,245 @@ window.addEventListener('pywebviewready', () => {
     $('#layer-country-border-width-readout').textContent = `${Number(event.target.value).toFixed(2)}px`;
     countryOverlay.schedule();
   });
+
+  (function initBorderColorPickers() {
+    const configs = [
+      {
+        kind: 'province',
+        stateKey: 'provinceBorderRgb',
+        defaultRgb: [255, 255, 255],
+        dotSelector: '.province-border-color',
+        onChange: () => scheduleProvinceBorderRender(),
+      },
+      {
+        kind: 'state',
+        stateKey: 'stateBorderRgb',
+        defaultRgb: [56, 200, 255],
+        dotSelector: '.state-border-color',
+        onChange: () => scheduleProvinceBorderRender(),
+      },
+      {
+        kind: 'country',
+        stateKey: 'countryBorderRgb',
+        defaultRgb: [255, 255, 0],
+        dotSelector: '.country-border-color',
+        onChange: () => countryOverlay.schedule(),
+      },
+    ];
+    const presets = [
+      [255, 255, 255],
+      [56, 200, 255],
+      [255, 255, 0],
+      [255, 79, 163],
+      [74, 222, 128],
+      [255, 138, 61],
+      [255, 77, 79],
+      [167, 139, 250],
+    ];
+
+    function hsvToRgb(h, s, v) {
+      const c = v * s;
+      const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+      const m = v - c;
+      let r1 = 0, g1 = 0, b1 = 0;
+      if (h < 60) [r1, g1, b1] = [c, x, 0];
+      else if (h < 120) [r1, g1, b1] = [x, c, 0];
+      else if (h < 180) [r1, g1, b1] = [0, c, x];
+      else if (h < 240) [r1, g1, b1] = [0, x, c];
+      else if (h < 300) [r1, g1, b1] = [x, 0, c];
+      else [r1, g1, b1] = [c, 0, x];
+      return [
+        Math.round((r1 + m) * 255),
+        Math.round((g1 + m) * 255),
+        Math.round((b1 + m) * 255),
+      ];
+    }
+
+    function rgbToHsv(r, g, b) {
+      const rf = r / 255, gf = g / 255, bf = b / 255;
+      const max = Math.max(rf, gf, bf), min = Math.min(rf, gf, bf);
+      const d = max - min;
+      let h = 0;
+      if (d > 1e-6) {
+        if (max === rf) h = 60 * (((gf - bf) / d) % 6);
+        else if (max === gf) h = 60 * ((bf - rf) / d + 2);
+        else h = 60 * ((rf - gf) / d + 4);
+        if (h < 0) h += 360;
+      }
+      return [h, max === 0 ? 0 : d / max, max];
+    }
+
+    const controllers = new Map();
+
+    function closeAllDrawers(exceptKind = null) {
+      for (const [kind, ctrl] of controllers) {
+        if (kind === exceptKind) continue;
+        ctrl.drawer.hidden = true;
+        ctrl.trigger.setAttribute('aria-expanded', 'false');
+      }
+    }
+
+    for (const cfg of configs) {
+      const trigger = $(`[data-border-color-trigger="${cfg.kind}"]`);
+      const drawer = $(`#border-color-drawer-${cfg.kind}`);
+      const dot = $(cfg.dotSelector);
+      if (!trigger || !drawer || !dot) continue;
+
+      let [hue, sat, val] = rgbToHsv(...state[cfg.stateKey]);
+
+      drawer.innerHTML = `
+        <div class="border-palette-canvas-wrap">
+          <canvas class="border-palette-sv" width="210" height="92"></canvas>
+          <span class="border-palette-cursor" aria-hidden="true"></span>
+        </div>
+        <input type="range" class="border-palette-hue" min="0" max="360" step="1"
+               value="${Math.round(hue)}" aria-label="색상 (Hue)" />
+        <div class="border-palette-presets">
+          ${presets.map(([pr, pg, pb]) => {
+            const hex = rgbToHex([pr, pg, pb]).toUpperCase();
+            return `<button type="button" class="border-preset-swatch" data-rgb="${pr},${pg},${pb}" style="background:${hex}" title="${hex}"></button>`;
+          }).join('')}
+          <button type="button" class="border-color-reset" title="기본 색상으로 복원">기본값</button>
+        </div>
+        <div class="border-rgb-inputs">
+          <label>R<input type="number" data-ch="0" min="0" max="255" step="1" /></label>
+          <label>G<input type="number" data-ch="1" min="0" max="255" step="1" /></label>
+          <label>B<input type="number" data-ch="2" min="0" max="255" step="1" /></label>
+          <span class="rgb-text border-hex-readout"></span>
+        </div>
+      `;
+
+      const svWrap = drawer.querySelector('.border-palette-canvas-wrap');
+      const svCanvas = drawer.querySelector('.border-palette-sv');
+      const svCtx = svCanvas.getContext('2d');
+      const cursor = drawer.querySelector('.border-palette-cursor');
+      const hueInput = drawer.querySelector('.border-palette-hue');
+      const rInput = drawer.querySelector('input[data-ch="0"]');
+      const gInput = drawer.querySelector('input[data-ch="1"]');
+      const bInput = drawer.querySelector('input[data-ch="2"]');
+      const hexReadout = drawer.querySelector('.border-hex-readout');
+
+      function drawSvSquare() {
+        const w = svCanvas.width, h = svCanvas.height;
+        const [hr, hg, hb] = hsvToRgb(hue, 1, 1);
+        svCtx.fillStyle = `rgb(${hr}, ${hg}, ${hb})`;
+        svCtx.fillRect(0, 0, w, h);
+        const whiteGrad = svCtx.createLinearGradient(0, 0, w, 0);
+        whiteGrad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        whiteGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        svCtx.fillStyle = whiteGrad;
+        svCtx.fillRect(0, 0, w, h);
+        const blackGrad = svCtx.createLinearGradient(0, 0, 0, h);
+        blackGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        blackGrad.addColorStop(1, 'rgba(0, 0, 0, 1)');
+        svCtx.fillStyle = blackGrad;
+        svCtx.fillRect(0, 0, w, h);
+      }
+
+      function syncUi(rgb, updateHsv = true) {
+        if (updateHsv) {
+          const [nh, ns, nv] = rgbToHsv(rgb[0], rgb[1], rgb[2]);
+          if (ns > 1e-4) hue = nh;
+          sat = ns;
+          val = nv;
+          hueInput.value = String(Math.round(hue));
+        }
+        drawSvSquare();
+        cursor.style.left = `${(sat * 100).toFixed(1)}%`;
+        cursor.style.top = `${((1 - val) * 100).toFixed(1)}%`;
+        const hex = rgbToHex(rgb).toUpperCase();
+        dot.style.background = hex;
+        rInput.value = String(rgb[0]);
+        gInput.value = String(rgb[1]);
+        bInput.value = String(rgb[2]);
+        hexReadout.textContent = hex;
+      }
+
+      function applyRgb(nextRgb, updateHsv = true) {
+        const clamped = [
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[0]) || 0))),
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[1]) || 0))),
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[2]) || 0))),
+        ];
+        state[cfg.stateKey] = clamped;
+        syncUi(clamped, updateHsv);
+        cfg.onChange();
+      }
+
+      function pickFromPointer(event) {
+        const rect = svWrap.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        sat = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        val = Math.max(0, Math.min(1, 1 - (event.clientY - rect.top) / rect.height));
+        applyRgb(hsvToRgb(hue, sat, val), false);
+      }
+
+      let draggingSv = false;
+      svWrap.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        draggingSv = true;
+        svWrap.setPointerCapture?.(event.pointerId);
+        pickFromPointer(event);
+      });
+      svWrap.addEventListener('pointermove', event => {
+        if (!draggingSv) return;
+        pickFromPointer(event);
+      });
+      const endSvDrag = event => {
+        if (!draggingSv) return;
+        draggingSv = false;
+        svWrap.releasePointerCapture?.(event.pointerId);
+      };
+      svWrap.addEventListener('pointerup', endSvDrag);
+      svWrap.addEventListener('pointercancel', endSvDrag);
+
+      hueInput.addEventListener('input', () => {
+        hue = Math.max(0, Math.min(360, Number(hueInput.value) || 0));
+        if (sat < 0.02 && val > 0.98) sat = 1; // 흰색 상태에서 색상환 조작 시 즉시 색 반영
+        applyRgb(hsvToRgb(hue, sat, val), false);
+      });
+
+      for (const numInput of [rInput, gInput, bInput]) {
+        numInput.addEventListener('input', () => {
+          applyRgb([rInput.value, gInput.value, bInput.value], true);
+        });
+      }
+
+      drawer.addEventListener('click', event => {
+        const swatch = event.target.closest('.border-preset-swatch');
+        if (swatch && swatch.dataset.rgb) {
+          const parts = swatch.dataset.rgb.split(',').map(Number);
+          applyRgb(parts, true);
+          return;
+        }
+        if (event.target.closest('.border-color-reset')) {
+          applyRgb(cfg.defaultRgb.slice(), true);
+        }
+      });
+
+      trigger.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const opening = drawer.hidden;
+        closeAllDrawers(cfg.kind);
+        drawer.hidden = !opening;
+        trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (opening) syncUi(state[cfg.stateKey], true);
+      });
+
+      syncUi(state[cfg.stateKey], true);
+      controllers.set(cfg.kind, { trigger, drawer });
+    }
+
+    document.addEventListener('pointerdown', event => {
+      if (event.target.closest('.border-layer-group')) return;
+      closeAllDrawers();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeAllDrawers();
+    });
+  })();
 
   const referenceList = $('#reference-layer-list');
   function referenceLayerForEvent(event) {
@@ -7145,6 +7425,7 @@ window.addEventListener('pywebviewready', () => {
         alert(msg);
         if (!dryRun) {
           hideDialog();
+          victoryPointOverlay.reloadIfActive();
           // 저장 후 메모리 상태도 최신으로. 간단히 페이지 reload는 너무 강하니
           // 사용자에게 안내만.
           // (실제 메모리 동기화는 self.provinces가 백엔드에서 갱신됨)

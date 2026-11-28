@@ -34,10 +34,21 @@ def int_to_rgb(n: int) -> tuple[int, int, int]:
 
 
 def find_used_colors(provinces_arr: np.ndarray) -> set[tuple[int, int, int]]:
-    """이미지에서 실제로 사용 중인 RGB 집합."""
+    """이미지에서 실제로 사용 중인 RGB 집합 (24비트 불리언 테이블로 O(N) 탐색)."""
     packed = rgb_to_int(provinces_arr)  # (H, W) int32
-    unique = np.unique(packed)
-    return {int_to_rgb(int(n)) for n in unique}
+    present = np.zeros(1 << 24, dtype=np.bool_)
+    present[packed.ravel()] = True
+    unique = np.flatnonzero(present)
+    return {int_to_rgb(int(n)) for n in unique.tolist()}
+
+
+def count_live_provinces(provinces_arr: np.ndarray) -> int:
+    """(0,0,0)을 제외한 현재 BMP 내 고유 프로빈스 RGB 개수."""
+    packed = rgb_to_int(provinces_arr)
+    present = np.zeros(1 << 24, dtype=np.bool_)
+    present[packed.ravel()] = True
+    present[0] = False
+    return int(np.count_nonzero(present))
 
 
 def find_adjacent_colors(

@@ -119,7 +119,11 @@ class CountryOverlay {
       note.title = this.pending ? '' : `common/countries/colors.txt: ${this.missingColors.join(', ')}`;
       if (borders && !needBorders) {
         this.canvas.style.display = 'block';
-        this.renderer.render(map, Number(document.querySelector('#layer-country-border-width').value) || 3.5);
+        this.renderer.render(
+          map,
+          Number(document.querySelector('#layer-country-border-width').value) || 3.5,
+          map.countryBorderRgb || [255, 255, 0],
+        );
       }
     } catch (error) { this.fail(error.message); }
   }

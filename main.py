@@ -4,20 +4,23 @@ JS에서는 `window.pywebview.api.<method>(...)`로 백엔드를 호출한다.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
+from pathlib import Path
 import sys
 import threading
 import traceback
 from typing import Optional
 
 import numpy as np
+from PIL import Image
 import webview
 
 from core.color_pool import ColorPool
 from core.building_api import BuildingApi
 from core.country_colors import load_country_colors
 from core.province_locator import locate_province
-from core.victory_points import load_vanilla_victory_points
+from core.victory_points import load_mod_victory_points, load_vanilla_victory_points
 from core.building_definitions import discover_game_root
 from core.definitions import (
     MapPaths,
@@ -37,6 +40,7 @@ from core.map_loader import (
     load_graphical_terrain_index_names,
     load_provinces_bmp,
     load_rivers_bmp,
+    load_rivers_bundle,
     load_rivers_palette,
     load_supply_nodes,
     load_railways,
@@ -45,8 +49,10 @@ from core.map_loader import (
     load_state_files,
     load_strategic_regions,
     load_terrain_bmp,
+    load_terrain_bundle,
     load_terrain_categories,
     load_terrain_palette,
+    parse_state_text,
 )
 from core.map_saver import (
     analyze_for_save,
@@ -114,7 +120,7 @@ from core.delete import (
     find_best_absorber_rgb,
 )
 from core.external_files import apply_absorption_to_all
-from core.province_analyzer import find_used_colors
+from core.province_analyzer import count_live_provinces, find_used_colors
 from core.id_search import (
     IdMatch,
     SearchConfig,
@@ -168,6 +174,7 @@ class Api(BuildingApi):
         self._building_editor = None
         self._building_game_root = ''
         self._victory_point_game_root = ''
+        self._vanilla_states_cache: dict[str, list[StateInfo]] = {}
         self.paths: Optional[MapPaths] = None
         self.provinces_arr: Optional[np.ndarray] = None
         # disk_provinces_arr: 마지막 로드/저장 시점의 BMP 스냅샷.
@@ -206,28 +213,73 @@ class Api(BuildingApi):
 
     # -------- 파일 다이얼로그 ----------
 
-    def load_victory_points(self, game_root: str = '') -> dict:
+    def _get_cached_vanilla_states(self, game_root: str) -> list[StateInfo]:
+        if not game_root:
+            return []
+        key = str(Path(game_root).resolve())
+        cached = self._vanilla_states_cache.get(key)
+        if cached is not None:
+            return cached
+        states_dir = Path(key) / 'history' / 'states'
+        if not states_dir.is_dir():
+            return []
+        loaded = load_state_files(str(states_dir))
+        self._vanilla_states_cache[key] = loaded
+        return loaded
+
+    def load_victory_points(self, game_root: str = '', source: str = 'mod') -> dict:
         with self._lock:
             try:
                 if self.provinces_arr is None:
                     raise ValueError('먼저 맵을 불러오세요.')
-                root = (game_root or self._victory_point_game_root
-                        or self._building_game_root or discover_game_root())
-                if not root:
-                    raise ValueError('바닐라 게임 폴더를 찾지 못했습니다. 폴더 선택 버튼을 사용하세요.')
-                height, width = self.provinces_arr.shape[:2]
-                result = load_vanilla_victory_points(root, (width, height))
-                self._victory_point_game_root = root
-                return result
+                requested_source = (source or 'mod').strip().lower()
+                if self.paths is None or requested_source == 'vanilla':
+                    root = (game_root or self._victory_point_game_root
+                            or self._building_game_root or discover_game_root())
+                    if not root:
+                        raise ValueError('바닐라 게임 폴더를 찾지 못했습니다. 폴더 선택 버튼을 사용하세요.')
+                    height, width = self.provinces_arr.shape[:2]
+                    result = load_vanilla_victory_points(root, (width, height))
+                    self._victory_point_game_root = root
+                    return result
+
+                if game_root:
+                    if not (Path(game_root) / 'history/states').is_dir():
+                        raise ValueError('history/states가 있는 게임 또는 참조 폴더를 선택하세요.')
+                    self._victory_point_game_root = game_root
+                    self._vanilla_states_cache.pop(str(Path(game_root).resolve()), None)
+
+                base_root = (
+                    game_root
+                    or self._victory_point_game_root
+                    or self._building_game_root
+                    or discover_game_root()
+                )
+                if base_root and not self._victory_point_game_root:
+                    self._victory_point_game_root = base_root
+                mod_resolved = Path(self.paths.mod_root).resolve()
+                same_root = bool(base_root) and Path(base_root).resolve() == mod_resolved
+                vanilla_cache = (
+                    [] if same_root else (self._get_cached_vanilla_states(base_root) if base_root else None)
+                )
+                return load_mod_victory_points(
+                    mod_root=self.paths.mod_root,
+                    mod_states=self.states,
+                    provinces=self.provinces,
+                    provinces_arr=self.provinces_arr,
+                    disk_provinces_arr=self.disk_provinces_arr,
+                    game_root=base_root,
+                    vanilla_states_cache=vanilla_cache,
+                )
             except Exception as error:
                 return {'ok': False, 'error': str(error)}
 
-    def pick_victory_point_game_root(self) -> dict:
+    def pick_victory_point_game_root(self, source: str = 'vanilla') -> dict:
         try:
             result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
             if not result:
                 return {'ok': False, 'cancelled': True}
-            return self.load_victory_points(result[0])
+            return self.load_victory_points(result[0], source=source)
         except Exception as error:
             return {'ok': False, 'error': str(error)}
 
@@ -249,47 +301,126 @@ class Api(BuildingApi):
             return {"ok": False, "error": str(exc), "trace": traceback.format_exc()}
 
     def load_map_folder(self, folder: str) -> dict:
-        """주어진 폴더에서 맵 파일들을 로드해 프론트엔드에 전송용 데이터 반환."""
+        """주어진 폴더에서 맵 파일들을 병렬 로드해 프론트엔드에 전송용 데이터 반환."""
         with self._lock:
             try:
                 paths = find_map_paths(folder)
                 self._building_editor = None
                 self.paths = paths
 
-                self.provinces_arr = load_provinces_bmp(paths.provinces_bmp)
-                # 디스크 BMP 백업: 저장 시점에 "디스크 vs 현재" 비교로 부모 추적을
-                # 정확히 재구성한다. 중간에 만들어지고 사라진 임시 RGB는 무시되며,
-                # 디스크 RGB → 최종 RGB 직결 매핑이 자연스럽게 만들어진다.
-                self.disk_provinces_arr = self.provinces_arr.copy()
-                self.terrain_arr = load_terrain_bmp(paths.terrain_bmp)
-                self.terrain_palette = load_terrain_palette(paths.terrain_bmp)
+                with Image.open(paths.provinces_bmp) as prov_header:
+                    width, height = prov_header.size
+                expected_shape = (height, width)
+
+                def _load_provinces_task():
+                    arr = load_provinces_bmp(paths.provinces_bmp)
+                    disk_arr = arr.copy()
+                    png_url = encode_image_to_png_base64(arr)
+                    live_cnt = count_live_provinces(arr)
+                    return arr, disk_arr, png_url, live_cnt
+
+                def _load_heightmap_task():
+                    hm = load_heightmap_bmp(paths.heightmap_bmp)
+                    editable = (
+                        hm is not None
+                        and hm.ndim == 2
+                        and hm.shape[:2] == expected_shape
+                    )
+                    hm_url = (
+                        encode_image_to_png_base64(hm)
+                        if editable and hm is not None else None
+                    )
+                    return hm, editable, hm_url
+
+                def _load_defs_and_common_task():
+                    supply_nodes = load_supply_nodes(paths.supply_nodes_txt)
+                    railways = load_railways(paths.railways_txt)
+                    provinces = load_definition_csv(paths.definition_csv)
+                    continents = load_continent_txt(paths.continent_txt)
+                    terrain_cats = load_terrain_categories(paths.common_terrain_dir)
+                    terrain_idx_names = load_graphical_terrain_index_names(
+                        paths.common_terrain_dir
+                    )
+                    c_colors = load_country_colors(
+                        os.path.join(paths.mod_root, "common", "countries", "colors.txt")
+                    )
+                    state_cat_names = load_state_category_names(
+                        os.path.join(paths.mod_root, "common", "state_category")
+                    )
+                    res_names = load_resource_names(
+                        os.path.join(paths.mod_root, "common", "resources")
+                    )
+                    regions = load_strategic_regions(paths.strategicregions_dir)
+                    return (
+                        supply_nodes,
+                        railways,
+                        provinces,
+                        continents,
+                        terrain_cats,
+                        terrain_idx_names,
+                        c_colors,
+                        state_cat_names,
+                        res_names,
+                        regions,
+                    )
+
+                with ThreadPoolExecutor(max_workers=6) as executor:
+                    fut_prov = executor.submit(_load_provinces_task)
+                    fut_terr = executor.submit(
+                        load_terrain_bundle, paths.terrain_bmp, expected_shape
+                    )
+                    fut_riv = executor.submit(
+                        load_rivers_bundle, paths.rivers_bmp, expected_shape
+                    )
+                    fut_hm = executor.submit(_load_heightmap_task)
+                    fut_states = executor.submit(load_state_files, paths.history_states_dir)
+                    fut_defs = executor.submit(_load_defs_and_common_task)
+
+                    (
+                        self.provinces_arr,
+                        self.disk_provinces_arr,
+                        provinces_data_url,
+                        live_province_count,
+                    ) = fut_prov.result()
+                    (
+                        self.terrain_arr,
+                        self.terrain_palette,
+                        terrain_editable,
+                        terrain_data_url,
+                        terrain_index_data_url,
+                        used_terrain_indices,
+                    ) = fut_terr.result()
+                    (
+                        self.rivers_arr,
+                        self.rivers_palette,
+                        rivers_editable,
+                        rivers_data_url,
+                        rivers_index_data_url,
+                    ) = fut_riv.result()
+                    (
+                        self.heightmap_arr,
+                        heightmap_editable,
+                        heightmap_data_url,
+                    ) = fut_hm.result()
+                    self.states = fut_states.result()
+                    (
+                        self.supply_nodes,
+                        self.railways,
+                        self.provinces,
+                        self.continents,
+                        self.terrain_categories,
+                        self.terrain_index_names,
+                        country_colors,
+                        self.state_category_names,
+                        self.resource_names,
+                        self.regions,
+                    ) = fut_defs.result()
+
                 self.terrain_dirty = False
-                self.heightmap_arr = load_heightmap_bmp(paths.heightmap_bmp)
                 self.heightmap_dirty = False
                 self.world_normal_stale = not os.path.isfile(paths.world_normal_bmp)
-                self.rivers_arr = load_rivers_bmp(paths.rivers_bmp)
-                self.rivers_palette = load_rivers_palette(paths.rivers_bmp)
                 self.rivers_dirty = False
-                self.supply_nodes = load_supply_nodes(paths.supply_nodes_txt)
-                self.railways = load_railways(paths.railways_txt)
                 self.supply_dirty = False
-                self.provinces = load_definition_csv(paths.definition_csv)
-                self.continents = load_continent_txt(paths.continent_txt)
-                self.terrain_categories = load_terrain_categories(paths.common_terrain_dir)
-                self.terrain_index_names = load_graphical_terrain_index_names(
-                    paths.common_terrain_dir
-                )
-                self.states = load_state_files(paths.history_states_dir)
-                country_colors = load_country_colors(
-                    os.path.join(paths.mod_root, "common", "countries", "colors.txt")
-                )
-                self.state_category_names = load_state_category_names(
-                    os.path.join(paths.mod_root, "common", "state_category")
-                )
-                self.resource_names = load_resource_names(
-                    os.path.join(paths.mod_root, "common", "resources")
-                )
-                self.regions = load_strategic_regions(paths.strategicregions_dir)
 
                 self.color_pool = ColorPool(p.rgb for p in self.provinces)
 
@@ -304,25 +435,6 @@ class Api(BuildingApi):
                 lake_rgbs = [list(p.rgb) for p in self.provinces if p.type == "lake"]
                 sea_rgbs = [list(p.rgb) for p in self.provinces if p.type == "sea"]
 
-                # 오버레이 레이어용 PNG 데이터 URL.
-                # rivers: 흰색(땅)/회색(바다) 알파 0 처리 → 강만 보임.
-                # terrain: 팔레트 적용 RGB 변환 → 회색조가 아닌 진짜 색상.
-                rivers_data_url = encode_rivers_layer_png_base64(paths.rivers_bmp)
-                terrain_data_url = encode_terrain_layer_png_base64(paths.terrain_bmp)
-                terrain_editable = (
-                    self.terrain_arr is not None
-                    and self.terrain_arr.ndim == 2
-                    and self.terrain_palette is not None
-                    and self.terrain_arr.shape[:2] == self.provinces_arr.shape[:2]
-                )
-                terrain_index_data_url = (
-                    encode_image_to_png_base64(self.terrain_arr)
-                    if terrain_editable else None
-                )
-                used_terrain_indices = (
-                    set(int(v) for v in np.unique(self.terrain_arr).tolist())
-                    if terrain_editable else set()
-                )
                 terrain_palette_entries = []
                 if terrain_editable and self.terrain_palette is not None:
                     for index, color in enumerate(self.terrain_palette):
@@ -333,17 +445,6 @@ class Api(BuildingApi):
                             "name": category_name,
                             "used": index in used_terrain_indices,
                         })
-                heightmap_editable = (
-                    self.heightmap_arr is not None
-                    and self.heightmap_arr.ndim == 2
-                    and self.heightmap_arr.shape[:2] == self.provinces_arr.shape[:2]
-                )
-                rivers_editable = (
-                    self.rivers_arr is not None
-                    and self.rivers_arr.ndim == 2
-                    and self.rivers_palette is not None
-                    and self.rivers_arr.shape[:2] == self.provinces_arr.shape[:2]
-                )
 
                 return {
                     "ok": True,
@@ -351,25 +452,19 @@ class Api(BuildingApi):
                     "modRoot": paths.mod_root,
                     "width": width,
                     "height": height,
-                    "imageDataUrl": encode_image_to_png_base64(self.provinces_arr),
+                    "imageDataUrl": provinces_data_url,
                     "riversImageDataUrl": rivers_data_url,
                     "terrainImageDataUrl": terrain_data_url,
                     "terrainIndexDataUrl": terrain_index_data_url,
                     "terrainEditable": terrain_editable,
                     "terrainPalette": terrain_palette_entries,
                     "heightmapEditable": heightmap_editable,
-                    "heightmapImageDataUrl": (
-                        encode_image_to_png_base64(self.heightmap_arr)
-                        if heightmap_editable else None
-                    ),
+                    "heightmapImageDataUrl": heightmap_data_url,
                     "worldNormalAvailable": os.path.isfile(paths.world_normal_bmp),
                     "worldNormalStale": self.world_normal_stale,
                     "riversEditable": rivers_editable,
                     "riversPalette": self.rivers_palette if rivers_editable else [],
-                    "riversIndexDataUrl": (
-                        encode_image_to_png_base64(self.rivers_arr)
-                        if rivers_editable else None
-                    ),
+                    "riversIndexDataUrl": rivers_index_data_url,
                     "supplyEditable": (
                         os.path.isfile(paths.supply_nodes_txt)
                         and os.path.isfile(paths.railways_txt)
@@ -377,6 +472,7 @@ class Api(BuildingApi):
                     "supplyNodes": self.supply_nodes,
                     "railways": self.railways,
                     "provinceCount": len(self.provinces),
+                    "liveProvinceCount": live_province_count,
                     "lakeRgbs": lake_rgbs,
                     "seaRgbs": sea_rgbs,
                     "states": [
@@ -1555,6 +1651,9 @@ class Api(BuildingApi):
             except ValueError:
                 # The source editor deliberately permits unfinished script.
                 target.impassable = False
+            parsed_summary = parse_state_text(saved, file_path=target.file_path)
+            if parsed_summary is not None:
+                target.victory_points = parsed_summary.victory_points
             return {
                 "ok": True, "stateId": sid, "source": saved,
                 "owner": target.owner, "impassable": target.impassable,
@@ -1734,9 +1833,7 @@ class Api(BuildingApi):
         """
         if self.provinces_arr is None:
             return {"ok": False, "error": "맵이 로드되지 않았습니다."}
-        used = find_used_colors(self.provinces_arr)
-        used.discard((0, 0, 0))
-        count = len(used)
+        count = count_live_provinces(self.provinces_arr)
         return {
             "ok": True,
             "liveCount": count,
@@ -2173,6 +2270,8 @@ class Api(BuildingApi):
                         external_summary = apply_absorption_to_all(
                             self.paths.map_dir, self.paths.mod_root, absorption_map
                         )
+                        if external_summary.get("modifiedFiles"):
+                            self.states = load_state_files(self.paths.history_states_dir)
                     except Exception as exc:
                         traceback.print_exc()
                         external_summary = {
@@ -2203,9 +2302,7 @@ class Api(BuildingApi):
             self._building_editor = None
 
             # 라이브 프로빈스 카운트 (한도 카운터 갱신용)
-            live_used = find_used_colors(self.provinces_arr)
-            live_used.discard((0, 0, 0))
-            live_count = len(live_used)
+            live_count = count_live_provinces(self.provinces_arr)
             if terrain_saved:
                 self.terrain_dirty = False
             if heightmap_saved:
@@ -2353,8 +2450,9 @@ class Api(BuildingApi):
             if not dry_run:
                 # definition.csv 재작성 (placeholder 제거 + mover 이동)
                 rewrite_definition_csv(plan, self.paths.definition_csv)
-                # 메모리상 self.provinces도 갱신
+                # 메모리상 self.provinces 및 스테이트 승점/할당도 갱신
                 self.provinces = list(plan.new_provinces)
+                self.states = load_state_files(self.paths.history_states_dir)
 
             return {
                 "ok": True,

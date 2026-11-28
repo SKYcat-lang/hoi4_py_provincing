@@ -77,3 +77,65 @@ test('missing game files and bridge failures are visible; no map skips the bridg
   await overlay.loadMarkers(false);
   assert.match(options.feedback.textContent, /먼저 맵/);
 });
+
+test('sourceSelect switches between mod and vanilla, reloadIfActive refreshes, and erased markers use warning color', async () => {
+  const calls = [];
+  const element = () => ({checked: true, value: 'mod', style: {}, handlers: {},
+    addEventListener(name, handler) { this.handlers[name] = handler; }});
+  const styles = [];
+  const context = new Proxy({}, {
+    set(target, key, value) {
+      target[key] = value;
+      if (key === 'fillStyle') styles.push(value);
+      return true;
+    },
+    get: (target, key) => target[key] || (() => {}),
+  });
+  const sourceSelect = element();
+  const options = {
+    canvas: {...element(), getContext: () => context},
+    toggle: element(),
+    sourceSelect,
+    folderButton: element(),
+    feedback: element(),
+    viewport: {clientWidth: 800, clientHeight: 600},
+    getMapState: () => ({loaded: true, mode: 'province', panX: 0, panY: 0, zoom: 1}),
+    load: async (pick, src) => {
+      calls.push([pick, src]);
+      return {
+        ok: true,
+        sourceLabel: src === 'vanilla' ? '바닐라 원본' : '현재 모드',
+        markers: [{x: 10.5, y: 10.5, value: 15, erased: src === 'mod'}],
+        erasedCount: src === 'mod' ? 1 : 0,
+        missingProvinceIds: [],
+        gameRoot: 'root',
+      };
+    },
+    report() {},
+  };
+  const environment = vm.createContext({
+    options, window: {devicePixelRatio: 1},
+    ResizeObserver: class {observe() {}}, requestAnimationFrame: () => 1,
+  });
+  vm.runInContext(source, environment);
+  const overlay = vm.runInContext('new VictoryPointOverlay(options)', environment);
+  await overlay.loadMarkers(false);
+  overlay.render();
+  assert.deepEqual(calls, [[false, 'mod']]);
+  assert.match(options.feedback.textContent, /현재 모드/);
+  assert.match(options.feedback.textContent, /덮어씀 1개/);
+  assert.ok(styles.includes('#ff8a65'));
+
+  styles.length = 0;
+  sourceSelect.value = 'vanilla';
+  sourceSelect.handlers.change();
+  await new Promise(resolve => setImmediate(resolve));
+  overlay.render();
+  assert.deepEqual(calls[1], [false, 'vanilla']);
+  assert.match(options.feedback.textContent, /바닐라 원본/);
+  assert.ok(styles.includes('#ffe082'));
+
+  overlay.reloadIfActive();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 3);
+});

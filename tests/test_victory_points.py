@@ -83,6 +83,102 @@ class VictoryPointTests(unittest.TestCase):
                 self.assertTrue(api.load_victory_points()['ok'])
             self.assertFalse(api.load_victory_points(str(Path(folder, 'missing')))['ok'])
 
+    def test_opened_mod_victory_points_with_replace_path_custom_size_and_live_edits(self):
+        with tempfile.TemporaryDirectory() as vanilla_dir, tempfile.TemporaryDirectory() as mod_dir:
+            self.make_game(Path(vanilla_dir))
+            mod = Path(mod_dir)
+            (mod / 'map').mkdir()
+            (mod / 'history/states').mkdir(parents=True)
+            (mod / 'descriptor.mod').write_text('replace_path = "history/states"\n', encoding='utf-8')
+            pixels = np.zeros((8, 12, 3), np.uint8)
+            pixels[1:3, 2:5] = (11, 22, 33)
+            pixels[5:7, 8:10] = (44, 55, 66)
+            Image.fromarray(pixels).save(mod / 'map/provinces.bmp')
+            (mod / 'map/definition.csv').write_text(
+                '0;0;0;0;land;false;unknown;0\n'
+                '10;11;22;33;land;false;plains;1\n'
+                '20;44;55;66;land;false;plains;1\n',
+                encoding='utf-8',
+            )
+            (mod / 'history/states/100-mod.txt').write_text(
+                'state = { id = 100 provinces = { 10 20 } history = { '
+                'owner = MOD victory_points = { 10 25 } victory_points = { 20 5 } } }',
+                encoding='utf-8',
+            )
+            api = Api()
+            loaded = api.load_map_folder(str(mod))
+            self.assertTrue(loaded['ok'], loaded)
+            self.assertEqual(loaded['liveProvinceCount'], 2)
+            with patch('main.discover_game_root', return_value=vanilla_dir):
+                vp = api.load_victory_points()
+            self.assertTrue(vp['ok'], vp)
+            self.assertEqual(vp['sourceKind'], 'mod_only')
+            self.assertEqual([(m['provinceId'], m['value']) for m in vp['markers']], [(10, 25.0), (20, 5.0)])
+
+            # 칠하기로 프로빈스 20이 덮여도 원본 스냅샷 위치에서 erased 마커로 보존
+            api.provinces_arr[5:7, 8:10] = (11, 22, 33)
+            vp_after_paint = api.load_victory_points()
+            self.assertEqual(vp_after_paint['erasedCount'], 1)
+            erased_marker = next(m for m in vp_after_paint['markers'] if m['provinceId'] == 20)
+            self.assertTrue(erased_marker.get('erased'))
+
+            # 스테이트 원문 편집 저장 시 승점 즉시 갱신
+            updated = api.update_state_source(
+                100,
+                'state = { id = 100 provinces = { 10 20 } history = { '
+                'owner = MOD victory_points = { 10 40 } } }',
+            )
+            self.assertTrue(updated['ok'], updated)
+            vp_after_source = api.load_victory_points()
+            self.assertEqual([(m['provinceId'], m['value']) for m in vp_after_source['markers']], [(10, 40.0)])
+
+    def test_partial_mod_merges_vanilla_and_mod_states_and_allows_vanilla_reference(self):
+        with tempfile.TemporaryDirectory() as vanilla_dir, tempfile.TemporaryDirectory() as mod_dir:
+            vanilla = Path(vanilla_dir)
+            (vanilla / 'map').mkdir()
+            (vanilla / 'history/states').mkdir(parents=True)
+            pixels = np.zeros((6, 6, 3), np.uint8)
+            pixels[0:3, :] = (10, 20, 30)
+            pixels[3:6, :] = (40, 50, 60)
+            Image.fromarray(pixels).save(vanilla / 'map/provinces.bmp')
+            defs = (
+                '0;0;0;0;land;false;unknown;0\n'
+                '1;10;20;30;land;false;plains;1\n'
+                '2;40;50;60;land;false;plains;1\n'
+            )
+            (vanilla / 'map/definition.csv').write_text(defs, encoding='utf-8')
+            (vanilla / 'history/states/1-a.txt').write_text(
+                'state = { id = 1 provinces = { 1 } history = { victory_points = { 1 10 } } }',
+                encoding='utf-8',
+            )
+            (vanilla / 'history/states/2-b.txt').write_text(
+                'state = { id = 2 provinces = { 2 } history = { victory_points = { 2 20 } } }',
+                encoding='utf-8',
+            )
+
+            mod = Path(mod_dir)
+            (mod / 'map').mkdir()
+            (mod / 'history/states').mkdir(parents=True)
+            Image.fromarray(pixels).save(mod / 'map/provinces.bmp')
+            (mod / 'map/definition.csv').write_text(defs, encoding='utf-8')
+            # State 1만 모드에서 수정 (파일명이 달라도 state ID=1 기준으로 바닐라 덮어쓰기)
+            (mod / 'history/states/1-mod-renamed.txt').write_text(
+                'state = { id = 1 provinces = { 1 } history = { victory_points = { 1 35 } } }',
+                encoding='utf-8',
+            )
+
+            api = Api()
+            self.assertTrue(api.load_map_folder(str(mod))['ok'])
+            with patch('main.discover_game_root', return_value=vanilla_dir):
+                merged = api.load_victory_points('', 'mod')
+                vanilla_ref = api.load_victory_points('', 'vanilla')
+
+            self.assertTrue(merged['ok'], merged)
+            self.assertEqual(merged['sourceKind'], 'mod_merged')
+            self.assertEqual([(m['provinceId'], m['value']) for m in merged['markers']], [(1, 35.0), (2, 20.0)])
+            self.assertTrue(vanilla_ref['ok'], vanilla_ref)
+            self.assertEqual([(m['provinceId'], m['value']) for m in vanilla_ref['markers']], [(1, 10.0), (2, 20.0)])
+
 
 if __name__ == '__main__':
     unittest.main()
