@@ -411,6 +411,24 @@ function releaseDecodedImage(image) {
   }
 }
 
+function ensureCanvasSize(el, w = state.width, h = state.height) {
+  if (!el || w <= 0 || h <= 0) return false;
+  if (el.width !== w || el.height !== h) {
+    el.width = w;
+    el.height = h;
+    return true;
+  }
+  return false;
+}
+
+function releaseCanvasSurface(el) {
+  if (!el) return;
+  if (el.width !== 1 || el.height !== 1) {
+    el.width = 1;
+    el.height = 1;
+  }
+}
+
 async function loadTerrainEditorData(colorDataUrl, indexDataUrl) {
   state.terrainImageData = null;
   state.terrainPixelBuf = null;
@@ -420,30 +438,37 @@ async function loadTerrainEditorData(colorDataUrl, indexDataUrl) {
     loadImageElement(colorDataUrl),
     loadImageElement(indexDataUrl),
   ]);
+  if (!colorImage && !indexImage) return;
+
+  const decodeCanvas = document.createElement('canvas');
+  decodeCanvas.width = state.width;
+  decodeCanvas.height = state.height;
+  const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+  decodeCtx.imageSmoothingEnabled = false;
+
   if (colorImage) {
-    terrainLayerCtx.clearRect(0, 0, terrainLayerCanvas.width, terrainLayerCanvas.height);
-    terrainLayerCtx.drawImage(colorImage, 0, 0);
+    decodeCtx.clearRect(0, 0, state.width, state.height);
+    decodeCtx.drawImage(colorImage, 0, 0);
     releaseDecodedImage(colorImage);
-    state.terrainImageData = terrainLayerCtx.getImageData(
+    state.terrainImageData = decodeCtx.getImageData(
       0, 0, state.width, state.height,
     );
     state.terrainPixelBuf = state.terrainImageData.data;
   }
 
   if (indexImage) {
-    const indexCanvas = document.createElement('canvas');
-    indexCanvas.width = state.width;
-    indexCanvas.height = state.height;
-    const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
-    indexCtx.drawImage(indexImage, 0, 0);
+    decodeCtx.clearRect(0, 0, state.width, state.height);
+    decodeCtx.drawImage(indexImage, 0, 0);
     releaseDecodedImage(indexImage);
-    const rgba = indexCtx.getImageData(0, 0, state.width, state.height).data;
+    const rgba = decodeCtx.getImageData(0, 0, state.width, state.height).data;
     const indices = new Uint8Array(state.width * state.height);
     for (let source = 0, target = 0; source < rgba.length; source += 4, target++) {
       indices[target] = rgba[source];
     }
     state.terrainIndexBuf = indices;
   }
+  decodeCanvas.width = 1;
+  decodeCanvas.height = 1;
 }
 
 async function loadHeightmapEditorData(dataUrl) {
@@ -452,24 +477,41 @@ async function loadHeightmapEditorData(dataUrl) {
   state.heightmapValueBuf = null;
   const image = await loadImageElement(dataUrl);
   if (!image) return;
-  heightmapLayerCtx.clearRect(0, 0, state.width, state.height);
-  heightmapLayerCtx.drawImage(image, 0, 0);
+  const decodeCanvas = document.createElement('canvas');
+  decodeCanvas.width = state.width;
+  decodeCanvas.height = state.height;
+  const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+  decodeCtx.imageSmoothingEnabled = false;
+  decodeCtx.drawImage(image, 0, 0);
   releaseDecodedImage(image);
-  const imageData = heightmapLayerCtx.getImageData(0, 0, state.width, state.height);
+  const rgba = decodeCtx.getImageData(0, 0, state.width, state.height).data;
   const values = new Uint8Array(state.width * state.height);
-  for (let source = 0, target = 0; source < imageData.data.length; source += 4, target++) {
-    const value = imageData.data[source];
-    values[target] = value;
-    imageData.data[source] = value;
-    imageData.data[source + 1] = value;
-    imageData.data[source + 2] = value;
-    imageData.data[source + 3] = 255;
+  for (let source = 0, target = 0; source < rgba.length; source += 4, target++) {
+    values[target] = rgba[source];
   }
-  state.heightmapImageData = imageData;
-  state.heightmapPixelBuf = imageData.data;
+  decodeCanvas.width = 1;
+  decodeCanvas.height = 1;
   state.heightmapValueBuf = values;
-  if (state.heightmapHueDisplay) refreshHeightmapDisplay();
-  else heightmapLayerCtx.putImageData(imageData, 0, 0);
+}
+
+function ensureHeightmapLayerSurface() {
+  if (!state.heightmapEditable || !state.heightmapValueBuf) return;
+  const resized = ensureCanvasSize(heightmapLayerCanvas);
+  if (!state.heightmapImageData ||
+      state.heightmapImageData.width !== state.width ||
+      state.heightmapImageData.height !== state.height) {
+    state.heightmapImageData = heightmapLayerCtx.createImageData(state.width, state.height);
+    state.heightmapPixelBuf = state.heightmapImageData.data;
+    refreshHeightmapDisplay();
+  } else if (resized) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  }
+}
+
+function releaseHeightmapLayerSurface() {
+  releaseCanvasSurface(heightmapLayerCanvas);
+  state.heightmapImageData = null;
+  state.heightmapPixelBuf = null;
 }
 
 const RIVER_COLORS = new Map([
@@ -487,16 +529,47 @@ function setRiverDisplayPixel(offset, index) {
     state.riversFullPixelBuf[offset + 2] = color[2];
     state.riversFullPixelBuf[offset + 3] = 255;
   }
-  if (index <= 11) {
-    const overlayColor = RIVER_COLORS.get(index) || color;
-    state.riversPixelBuf[offset] = overlayColor[0];
-    state.riversPixelBuf[offset + 1] = overlayColor[1];
-    state.riversPixelBuf[offset + 2] = overlayColor[2];
-    state.riversPixelBuf[offset + 3] = 255;
-  } else {
-    // 12..255 are non-river comment/background indices and are ignored by HOI4.
-    state.riversPixelBuf[offset + 3] = 0;
+  if (state.riversPixelBuf) {
+    if (index <= 11) {
+      const overlayColor = RIVER_COLORS.get(index) || color;
+      state.riversPixelBuf[offset] = overlayColor[0];
+      state.riversPixelBuf[offset + 1] = overlayColor[1];
+      state.riversPixelBuf[offset + 2] = overlayColor[2];
+      state.riversPixelBuf[offset + 3] = 255;
+    } else {
+      // 12..255 are non-river comment/background indices and are ignored by HOI4.
+      state.riversPixelBuf[offset + 3] = 0;
+    }
   }
+}
+
+function ensureRiversFullImageData() {
+  if (!state.riversEditable || !state.riversIndexBuf) return null;
+  if (state.riversFullImageData &&
+      state.riversFullImageData.width === state.width &&
+      state.riversFullImageData.height === state.height) {
+    return state.riversFullImageData;
+  }
+  const fullImageData = ctx.createImageData(state.width, state.height);
+  const dst = fullImageData.data;
+  const indices = state.riversIndexBuf;
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const c = state.riversPalette[i] || RIVER_COLORS.get(i) || [0, 0, 0];
+    lut[i * 3] = c[0];
+    lut[i * 3 + 1] = c[1];
+    lut[i * 3 + 2] = c[2];
+  }
+  for (let idx = 0, off = 0; idx < indices.length; idx++, off += 4) {
+    const base = indices[idx] * 3;
+    dst[off] = lut[base];
+    dst[off + 1] = lut[base + 1];
+    dst[off + 2] = lut[base + 2];
+    dst[off + 3] = 255;
+  }
+  state.riversFullImageData = fullImageData;
+  state.riversFullPixelBuf = dst;
+  return fullImageData;
 }
 
 async function loadRiversEditorData(indexDataUrl, palette = []) {
@@ -513,16 +586,16 @@ async function loadRiversEditorData(indexDataUrl, palette = []) {
   indexCanvas.width = state.width;
   indexCanvas.height = state.height;
   const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
+  indexCtx.imageSmoothingEnabled = false;
   indexCtx.drawImage(image, 0, 0);
   releaseDecodedImage(image);
   const source = indexCtx.getImageData(0, 0, state.width, state.height).data;
+  indexCanvas.width = 1;
+  indexCanvas.height = 1;
   const indices = new Uint8Array(state.width * state.height);
-  const imageData = riversLayerCtx.createImageData(state.width, state.height);
-  const fullImageData = riversLayerCtx.createImageData(state.width, state.height);
+  const imageData = ctx.createImageData(state.width, state.height);
   state.riversImageData = imageData;
   state.riversPixelBuf = imageData.data;
-  state.riversFullImageData = fullImageData;
-  state.riversFullPixelBuf = fullImageData.data;
   for (let rgbaOffset = 0, indexOffset = 0;
        rgbaOffset < source.length;
        rgbaOffset += 4, indexOffset++) {
@@ -531,7 +604,27 @@ async function loadRiversEditorData(indexDataUrl, palette = []) {
     setRiverDisplayPixel(rgbaOffset, index);
   }
   state.riversIndexBuf = indices;
-  flushRiversCanvas();
+}
+
+function ensureSupplySelectionSurface() {
+  if (!state.loaded || !state.supplyEditable) return;
+  ensureCanvasSize(supplySelectionCanvas);
+  if (!state.supplySelectionImageData ||
+      state.supplySelectionImageData.width !== state.width ||
+      state.supplySelectionImageData.height !== state.height) {
+    state.supplySelectionImageData = supplySelectionCtx.createImageData(
+      state.width, state.height,
+    );
+    state.supplySelectionPixelBuf = state.supplySelectionImageData.data;
+    state.supplySelectionKey = '';
+  }
+}
+
+function releaseSupplySelectionSurface() {
+  releaseCanvasSurface(supplySelectionCanvas);
+  state.supplySelectionImageData = null;
+  state.supplySelectionPixelBuf = null;
+  state.supplySelectionKey = '';
 }
 
 function applyLayerVisibility(layerCanvas, enabled, opacityPercent) {
@@ -546,46 +639,69 @@ function refreshTerrainLayerVisibility() {
   const opacity = $('#layer-terrain-opacity');
   const readout = $('#layer-terrain-opacity-readout');
   if (!toggle || !opacity) return;
-  if (state.mode === 'terrain' && state.terrainEditable) {
-    applyLayerVisibility(terrainLayerCanvas, true, 100);
+  const opacityVal = parseInt(opacity.value, 10);
+  const inTerrainMode = state.mode === 'terrain' && state.terrainEditable;
+  const visible = Boolean(
+    state.loaded && state.terrainImageData &&
+    (inTerrainMode || (toggle.checked && opacityVal > 0))
+  );
+  if (visible) {
+    if (ensureCanvasSize(terrainLayerCanvas)) flushTerrainCanvas();
+    applyLayerVisibility(terrainLayerCanvas, true, inTerrainMode ? 100 : opacityVal);
   } else {
-    applyLayerVisibility(
-      terrainLayerCanvas,
-      toggle.checked,
-      parseInt(opacity.value, 10),
-    );
+    applyLayerVisibility(terrainLayerCanvas, false, opacityVal);
+    releaseCanvasSurface(terrainLayerCanvas);
   }
   if (readout) readout.textContent = `${opacity.value}%`;
 }
 
 function refreshSupportEditorLayers() {
-  heightmapLayerCanvas.style.opacity = (
-    state.mode === 'heightmap' && state.heightmapEditable ? '1' : '0'
-  );
-  if (state.mode === 'rivers' && state.riversEditable) {
-    if (state.riversDisplayMode !== 'full') flushRiversCanvas();
+  const inHeightmap = state.loaded && state.mode === 'heightmap' && state.heightmapEditable;
+  if (inHeightmap) {
+    ensureHeightmapLayerSurface();
+    heightmapLayerCanvas.style.opacity = '1';
+  } else {
+    heightmapLayerCanvas.style.opacity = '0';
+    releaseHeightmapLayerSurface();
+  }
+
+  const toggle = $('#layer-rivers-toggle');
+  const opacity = $('#layer-rivers-opacity');
+  const riversOpacityVal = opacity ? parseInt(opacity.value, 10) : 100;
+  if (state.loaded && state.mode === 'rivers' && state.riversEditable) {
+    ensureRiversFullImageData();
+    const resized = ensureCanvasSize(riversLayerCanvas);
+    if (resized || state.riversDisplayMode !== 'full') flushRiversCanvas();
     applyLayerVisibility(riversLayerCanvas, true, 100);
   } else {
-    if (state.riversDisplayMode !== 'overlay') flushRiversCanvas();
-    const toggle = $('#layer-rivers-toggle');
-    const opacity = $('#layer-rivers-opacity');
-    if (toggle && opacity) {
-      applyLayerVisibility(
-        riversLayerCanvas,
-        toggle.checked,
-        parseInt(opacity.value, 10),
-      );
+    state.riversFullImageData = null;
+    state.riversFullPixelBuf = null;
+    const riversVisible = Boolean(
+      state.loaded && state.riversImageData && toggle && toggle.checked && riversOpacityVal > 0
+    );
+    if (riversVisible) {
+      const resized = ensureCanvasSize(riversLayerCanvas);
+      if (resized || state.riversDisplayMode !== 'overlay') flushRiversCanvas();
+      applyLayerVisibility(riversLayerCanvas, true, riversOpacityVal);
+    } else {
+      if (toggle && opacity) applyLayerVisibility(riversLayerCanvas, false, riversOpacityVal);
+      releaseCanvasSurface(riversLayerCanvas);
+      state.riversDisplayMode = null;
     }
   }
+
+  const inSupply = Boolean(state.loaded && state.mode === 'supply' && state.supplyEditable);
   if (supplySvg) {
-    supplySvg.style.display = (
-      state.mode === 'supply' && state.supplyEditable ? 'block' : 'none'
-    );
+    supplySvg.style.display = inSupply ? 'block' : 'none';
   }
   if (supplySelectionCanvas) {
-    supplySelectionCanvas.style.opacity = (
-      state.mode === 'supply' && state.supplyEditable ? '1' : '0'
-    );
+    if (inSupply) {
+      ensureSupplySelectionSurface();
+      supplySelectionCanvas.style.opacity = '1';
+    } else {
+      supplySelectionCanvas.style.opacity = '0';
+      releaseSupplySelectionSurface();
+    }
   }
 }
 
@@ -1390,7 +1506,10 @@ function refreshHeightmapDisplay() {
   for (let index = 0; index < state.heightmapValueBuf.length; index++) {
     setHeightmapDisplayPixel(index * 4, state.heightmapValueBuf[index]);
   }
-  heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  if (heightmapLayerCanvas.width === state.width &&
+      heightmapLayerCanvas.height === state.height) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  }
 }
 
 function setHeightmapPixelRaw(x, y, value) {
@@ -1398,7 +1517,7 @@ function setHeightmapPixelRaw(x, y, value) {
   const index = y * state.width + x;
   const offset = index * 4;
   state.heightmapValueBuf[index] = value;
-  setHeightmapDisplayPixel(offset, value);
+  if (state.heightmapPixelBuf) setHeightmapDisplayPixel(offset, value);
 }
 
 function getRiverIndex(x, y) {
@@ -1612,21 +1731,27 @@ function refreshMapBase() {
 }
 
 function flushTerrainCanvas() {
-  if (state.terrainImageData) {
+  if (state.terrainImageData &&
+      terrainLayerCanvas.width === state.width &&
+      terrainLayerCanvas.height === state.height) {
     terrainLayerCtx.putImageData(state.terrainImageData, 0, 0);
   }
 }
 
 function flushHeightmapCanvas() {
-  if (state.heightmapImageData) {
+  if (state.heightmapImageData &&
+      heightmapLayerCanvas.width === state.width &&
+      heightmapLayerCanvas.height === state.height) {
     heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
   }
 }
 
 function flushRiversCanvas() {
   const full = state.mode === 'rivers';
-  const imageData = full ? state.riversFullImageData : state.riversImageData;
-  if (imageData) {
+  const imageData = full ? ensureRiversFullImageData() : state.riversImageData;
+  if (imageData &&
+      riversLayerCanvas.width === state.width &&
+      riversLayerCanvas.height === state.height) {
     riversLayerCtx.putImageData(imageData, 0, 0);
     state.riversDisplayMode = full ? 'full' : 'overlay';
   }
@@ -1871,6 +1996,8 @@ function ensureProvinceBorderTextures(renderer) {
   if (renderer.width === state.width && renderer.height === state.height) return;
   renderer.width = state.width;
   renderer.height = state.height;
+  renderer.stateWidth = 0;
+  renderer.stateHeight = 0;
   renderer.textureReady = false;
   renderer.stateTextureReady = false;
 
@@ -1902,6 +2029,37 @@ function ensureProvinceBorderTextures(renderer) {
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
     throw new Error('프로빈스 경계 마스크 framebuffer를 만들 수 없습니다.');
   }
+
+  // 스테이트 경계 텍스처는 토글 활성화 전까지 1x1 플레이스홀더로 유지 (~59MB GPU VRAM 절감)
+  gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(
+    gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0,
+    gl.RGBA, gl.UNSIGNED_BYTE, null,
+  );
+
+  gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(
+    gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0,
+    gl.RED, gl.UNSIGNED_BYTE, null,
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function ensureStateBorderTextures(renderer) {
+  ensureProvinceBorderTextures(renderer);
+  if (renderer.stateWidth === state.width && renderer.stateHeight === state.height) return;
+  const { gl } = renderer;
+  renderer.stateWidth = state.width;
+  renderer.stateHeight = state.height;
+  renderer.stateTextureReady = false;
 
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1981,16 +2139,24 @@ function uploadProvinceBorderPixels(renderer, bounds) {
 
 function uploadStateBorderPixels(renderer) {
   const { gl } = renderer;
-  ensureProvinceBorderTextures(renderer);
-  state.stateBorderImageData = buildAreaImageData(
-    state.assignments, state.stateById, null,
+  ensureStateBorderTextures(renderer);
+  const canReuseStateImage = (
+    !state.stateImageDirty &&
+    state.stateImageData &&
+    state.selectedStateId === null &&
+    state.stateImageData.width === state.width &&
+    state.stateImageData.height === state.height
   );
+  const borderImg = canReuseStateImage
+    ? state.stateImageData
+    : buildAreaImageData(state.assignments, state.stateById, null);
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texSubImage2D(
     gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
-    gl.RGBA, gl.UNSIGNED_BYTE, state.stateBorderImageData.data,
+    gl.RGBA, gl.UNSIGNED_BYTE, borderImg.data,
   );
+  state.stateBorderImageData = null;
   renderer.stateTextureReady = true;
 }
 
@@ -2971,6 +3137,8 @@ function renderProvinceMoveSelection() {
 function renderProvinceMoveDragPreview() {
   const bounds = state.provinceMoveBounds;
   if (!bounds || !state.provinceMoveSelectedPixels.length) return;
+  ensureCanvasSize(provinceMoveCanvas);
+  ensureCanvasSize(provinceMoveHoleCanvas);
   clearProvinceMoveCanvases();
   const cropWidth = bounds.maxX - bounds.minX + 1;
   const cropHeight = bounds.maxY - bounds.minY + 1;
@@ -3026,16 +3194,16 @@ function clearSupportLasso(announce = false) {
   state.supportLassoBounds = null;
   state.supportLassoDrawing = false;
   state.supportLassoDrag = null;
-  supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
+  releaseCanvasSurface(supportLassoCanvas);
   applySupportLassoCanvasTransform();
   scheduleSelectionOverlayRender();
   if (announce) setStatus('올가미 선택 해제');
 }
 
 function renderSupportLassoOverlay() {
-  supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
   const points = state.supportLassoPoints;
   if (!points.length || state.supportLassoMode !== state.mode) {
+    releaseCanvasSurface(supportLassoCanvas);
     applySupportLassoCanvasTransform();
     return;
   }
@@ -3043,9 +3211,13 @@ function renderSupportLassoOverlay() {
   const bounds = state.supportLassoBounds;
   const selectedPixels = state.supportLassoSelectedPixels;
   if (state.supportLassoDrag && bounds && selectedPixels.length) {
+    ensureCanvasSize(supportLassoCanvas);
+    supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
     const cropWidth = bounds.maxX - bounds.minX + 1;
     const cropHeight = bounds.maxY - bounds.minY + 1;
     const preview = supportLassoCtx.createImageData(cropWidth, cropHeight);
+    if (state.supportLassoMode === 'heightmap') ensureHeightmapLayerSurface();
+    else if (state.supportLassoMode === 'rivers') ensureRiversFullImageData();
     const source = state.supportLassoMode === 'terrain'
       ? state.terrainPixelBuf
       : (state.supportLassoMode === 'heightmap'
@@ -3066,6 +3238,8 @@ function renderSupportLassoOverlay() {
       preview.data[cropOffset + 3] = 255;
     }
     supportLassoCtx.putImageData(preview, bounds.minX, bounds.minY);
+  } else {
+    releaseCanvasSurface(supportLassoCanvas);
   }
 
   applySupportLassoCanvasTransform();
@@ -3471,10 +3645,17 @@ function setMode(name) {
   provinceMoveHoleCanvas.style.opacity = moveVisible ? '1' : '0';
   if (!moveVisible) {
     state.provinceMoveDrag = null;
+    releaseCanvasSurface(provinceMoveCanvas);
+    releaseCanvasSurface(provinceMoveHoleCanvas);
     applyProvinceMoveCanvasTransform();
   }
+  if (name !== 'region' && state.regionImageData) {
+    state.regionImageData = null;
+    state.regionImageDirty = true;
+  }
   scheduleSelectionOverlayRender();
-  protectCanvas.style.display = ['move', 'terrain', 'rivers', 'supply'].includes(name) ? 'none' : 'block';
+  const hideProtect = ['move', 'terrain', 'rivers', 'supply'].includes(name);
+  protectCanvas.style.display = hideProtect ? 'none' : 'block';
   const labels = {
     province: '프로빈스 편집',
     move: '프로빈스 이동',
@@ -3583,19 +3764,24 @@ function renderMarkers() {
 
 // 호환성: 기존 호출처가 drawXcrossingOverlay 사용 중이면 SVG 렌더로 위임
 function drawXcrossingOverlay() {
-  // overlay-canvas 비우기 (이전 잔상 제거)
-  if (overlayCanvas && overlayCanvas.width > 0) {
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  // 인접 모드가 아니면 overlay-canvas 서피스를 1x1로 반환해 VRAM을 절약
+  if (overlayCanvas && state.mode !== 'adjacency') {
+    releaseCanvasSurface(overlayCanvas);
   }
   renderMarkers();
 }
 
 // ---------- 호수/바다 보호 검정 오버레이 ----------
 function refreshProtectOverlay() {
-  // 보호 토글 OFF면 오버레이 비우기
-  protectCtx.clearRect(0, 0, protectCanvas.width, protectCanvas.height);
-  if (!state.loaded) return;
-  if (!state.protectLakes && !state.protectSea) return;
+  if (!state.loaded || (!state.protectLakes && !state.protectSea)) {
+    if (protectCanvas.width !== 1 || protectCanvas.height !== 1) {
+      protectCanvas.width = 1;
+      protectCanvas.height = 1;
+    } else {
+      protectCtx.clearRect(0, 0, 1, 1);
+    }
+    return;
+  }
 
   const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   // 24비트 RGB 비트셋 (2MB) — 엔디언 정렬 키로 픽셀당 비트시프트 0회
@@ -3616,9 +3802,19 @@ function refreshProtectOverlay() {
   }
   if (state.protectLakes) addKeySet(state.lakeRgbSet);
   if (state.protectSea) addKeySet(state.seaRgbSet);
-  if (!hasProtected) return;
+  if (!hasProtected) {
+    if (protectCanvas.width !== 1 || protectCanvas.height !== 1) {
+      protectCanvas.width = 1;
+      protectCanvas.height = 1;
+    } else {
+      protectCtx.clearRect(0, 0, 1, 1);
+    }
+    return;
+  }
 
   const w = state.width, h = state.height;
+  if (protectCanvas.width !== w) protectCanvas.width = w;
+  if (protectCanvas.height !== h) protectCanvas.height = h;
   const total = w * h;
   const out = protectCtx.createImageData(w, h);
   const dst = out.data;
@@ -4063,7 +4259,7 @@ function buildAreaImageData(assignments, areaById, selectedAreaId, reuseImageDat
 function ensureStateImageData() {
   if (!state.stateImageDirty && state.stateImageData) return;
   state.stateImageData = buildAreaImageData(
-    state.assignments, state.stateById, state.selectedStateId,
+    state.assignments, state.stateById, state.selectedStateId, state.stateImageData,
   );
   state.stateImageDirty = false;
 }
@@ -4071,7 +4267,7 @@ function ensureStateImageData() {
 function ensureRegionImageData() {
   if (!state.regionImageDirty && state.regionImageData) return;
   state.regionImageData = buildAreaImageData(
-    state.regionAssignments, state.regionById, state.selectedRegionId,
+    state.regionAssignments, state.regionById, state.selectedRegionId, state.regionImageData,
   );
   state.regionImageDirty = false;
 }
@@ -6071,6 +6267,7 @@ async function applyLoadedMap(result) {
   state.stateHistoryBusy = false;
   $('#state-history-dialog').classList.add('hidden');
   state.selectedRegionId = null;
+  state.stateImageData = null;
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.stateBorderImageData = null;
@@ -6080,26 +6277,17 @@ async function applyLoadedMap(result) {
 
   canvas.width = state.width;
   canvas.height = state.height;
-  overlayCanvas.width = state.width;
-  overlayCanvas.height = state.height;
-  protectCanvas.width = state.width;
-  protectCanvas.height = state.height;
-  heightmapLayerCanvas.width = state.width;
-  heightmapLayerCanvas.height = state.height;
-  riversLayerCanvas.width = state.width;
-  riversLayerCanvas.height = state.height;
-  terrainLayerCanvas.width = state.width;
-  terrainLayerCanvas.height = state.height;
+  releaseCanvasSurface(overlayCanvas);
+  releaseCanvasSurface(protectCanvas);
+  releaseHeightmapLayerSurface();
+  releaseCanvasSurface(riversLayerCanvas);
+  releaseCanvasSurface(terrainLayerCanvas);
   supplySvg.setAttribute('width', String(state.width));
   supplySvg.setAttribute('height', String(state.height));
-  supplySelectionCanvas.width = state.width;
-  supplySelectionCanvas.height = state.height;
-  provinceMoveHoleCanvas.width = state.width;
-  provinceMoveHoleCanvas.height = state.height;
-  provinceMoveCanvas.width = state.width;
-  provinceMoveCanvas.height = state.height;
-  supportLassoCanvas.width = state.width;
-  supportLassoCanvas.height = state.height;
+  releaseSupplySelectionSurface();
+  releaseCanvasSurface(provinceMoveHoleCanvas);
+  releaseCanvasSurface(provinceMoveCanvas);
+  releaseCanvasSurface(supportLassoCanvas);
   state.provinceMoveSelectedIds = new Set();
   state.provinceMoveSelectedPixels = new Uint32Array(0);
   state.provinceMoveBounds = null;
@@ -6112,12 +6300,6 @@ async function applyLoadedMap(result) {
   state.supportLassoDrag = null;
   selectionOverlayMaskDirty = true;
   scheduleSelectionOverlayRender();
-  supportLassoCtx.clearRect(0, 0, state.width, state.height);
-  state.supplySelectionImageData = supplySelectionCtx.createImageData(
-    state.width, state.height,
-  );
-  state.supplySelectionPixelBuf = state.supplySelectionImageData.data;
-  state.supplySelectionKey = '';
 
   // 프로빈스 본체 + 보조 레이어 이미지들을 병렬 디코딩
   const provincesImagePromise = loadImageElement(result.imageDataUrl);
@@ -6131,7 +6313,7 @@ async function applyLoadedMap(result) {
   const riversTask = loadRiversEditorData(
     result.riversIndexDataUrl,
     result.riversPalette || [],
-  ).catch(error => {
+  ).catch(async error => {
     console.warn('rivers editor data load failed', error);
     state.riversEditable = false;
     state.riversImageData = null;
@@ -6139,7 +6321,22 @@ async function applyLoadedMap(result) {
     state.riversFullImageData = null;
     state.riversFullPixelBuf = null;
     state.riversIndexBuf = null;
-    loadOverlayLayer(riversLayerCanvas, riversLayerCtx, result.riversImageDataUrl);
+    if (result.riversImageDataUrl) {
+      const fallbackImg = await loadImageElement(result.riversImageDataUrl).catch(() => null);
+      if (fallbackImg) {
+        const tmp = document.createElement('canvas');
+        tmp.width = state.width;
+        tmp.height = state.height;
+        const tmpCtx = tmp.getContext('2d', { willReadFrequently: true });
+        tmpCtx.imageSmoothingEnabled = false;
+        tmpCtx.drawImage(fallbackImg, 0, 0);
+        releaseDecodedImage(fallbackImg);
+        state.riversImageData = tmpCtx.getImageData(0, 0, state.width, state.height);
+        state.riversPixelBuf = state.riversImageData.data;
+        tmp.width = 1;
+        tmp.height = 1;
+      }
+    }
   });
   const terrainTask = loadTerrainEditorData(
     result.terrainImageDataUrl,
@@ -6162,11 +6359,10 @@ async function applyLoadedMap(result) {
     state.terrainPalette.length === 256
   );
   state.heightmapEditable = Boolean(
-    state.heightmapEditable && state.heightmapImageData && state.heightmapValueBuf
+    state.heightmapEditable && state.heightmapValueBuf
   );
   state.riversEditable = Boolean(
-    state.riversEditable && state.riversImageData &&
-    state.riversFullImageData && state.riversIndexBuf
+    state.riversEditable && state.riversImageData && state.riversIndexBuf
   );
 
   const terrainSelect = $('#terrain-palette-select');
@@ -7782,12 +7978,15 @@ window.AdjMode = (function () {
     // 인접 모드 아닐 때는 손대지 않음 (다른 모드의 overlay 잔상 보호)
     if (state.mode !== 'adjacency') return;
 
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    if (!fromRgb && !toRgb) return;
+    if (!fromRgb && !toRgb) {
+      releaseCanvasSurface(overlayCanvas);
+      return;
+    }
     if (!state.imageData) return;
 
     const src = state.imageData.data;
     const W = state.width, H = state.height;
+    ensureCanvasSize(overlayCanvas, W, H);
     const dst = overlayCtx.createImageData(W, H);
     const out = dst.data;
 
@@ -7914,10 +8113,8 @@ window.AdjMode = (function () {
       }
       updateStepStyles();
       updateAddBtn();
-      // 마스크 클리어
-      if (overlayCanvas && overlayCtx) {
-        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-      }
+      // 마스크 클리어 및 캔버스 백킹 서피스 해제
+      if (overlayCanvas) releaseCanvasSurface(overlayCanvas);
       // 인접 목록 즉시 갱신해서 영구 선 표시
       await refreshList();
       render();
@@ -8219,9 +8416,7 @@ window.AdjMode = (function () {
     updateHint();
     updateAddBtn();
     updateModeButtons();
-    if (overlayCanvas && overlayCtx) {
-      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    }
+    if (overlayCanvas) releaseCanvasSurface(overlayCanvas);
     if (listBody) {
       listBody.querySelectorAll('.adj-item.selected').forEach(el => el.classList.remove('selected'));
     }
