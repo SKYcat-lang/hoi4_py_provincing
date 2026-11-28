@@ -119,40 +119,63 @@ def province_color_at(provinces: np.ndarray, x: int, y: int) -> tuple[int, int, 
 
 def province_mask_at(provinces: np.ndarray, x: int, y: int) -> np.ndarray:
     """Return the provinces.bmp colour mask selected by ``x``/``y``."""
-    colour = province_color_at(provinces, x, y)
-    return np.all(provinces[..., :3] == colour, axis=2)
+    r, g, b = province_color_at(provinces, x, y)
+    mask = provinces[..., 0] == r
+    mask &= provinces[..., 1] == g
+    mask &= provinces[..., 2] == b
+    return mask
 
 
-def _connected_coordinates(
-    eligible: np.ndarray, x: int, y: int
-) -> list[tuple[int, int]]:
-    """Return the 4-way connected component containing ``x``/``y``."""
-    height, width = eligible.shape
-    x, y = int(x), int(y)
-    if not (0 <= x < width and 0 <= y < height) or not eligible[y, x]:
+def _scanline_connected_spans(
+    height: int,
+    width: int,
+    x0: int,
+    y0: int,
+    build_row_mask,
+) -> list[tuple[int, int, int]]:
+    """Return 4-way connected horizontal spans ``(y, lx, rx)`` containing ``(x0, y0)``."""
+    x0, y0 = int(x0), int(y0)
+    if not (0 <= x0 < width and 0 <= y0 < height):
         return []
-    visited = np.zeros_like(eligible, dtype=bool)
-    visited[y, x] = True
-    queue = deque([(x, y)])
-    coordinates: list[tuple[int, int]] = []
-    while queue:
-        current_x, current_y = queue.popleft()
-        coordinates.append((current_x, current_y))
-        for next_x, next_y in (
-            (current_x - 1, current_y),
-            (current_x + 1, current_y),
-            (current_x, current_y - 1),
-            (current_x, current_y + 1),
-        ):
-            if (
-                0 <= next_x < width
-                and 0 <= next_y < height
-                and eligible[next_y, next_x]
-                and not visited[next_y, next_x]
-            ):
-                visited[next_y, next_x] = True
-                queue.append((next_x, next_y))
-    return coordinates
+    row_masks: dict[int, np.ndarray] = {}
+
+    def get_row(ry: int) -> np.ndarray:
+        mask = row_masks.get(ry)
+        if mask is None:
+            mask = build_row_mask(ry)
+            row_masks[ry] = mask
+        return mask
+
+    first_row = get_row(y0)
+    if not first_row[x0]:
+        return []
+
+    spans: list[tuple[int, int, int]] = []
+    stack: list[tuple[int, int]] = [(x0, y0)]
+    while stack:
+        sx, cy = stack.pop()
+        row = get_row(cy)
+        if not row[sx]:
+            continue
+        left_zeros = np.flatnonzero(~row[:sx])
+        lx = int(left_zeros[-1]) + 1 if left_zeros.size else 0
+        right_zeros = np.flatnonzero(~row[sx + 1:])
+        rx = sx + int(right_zeros[0]) if right_zeros.size else width - 1
+        row[lx:rx + 1] = False
+        spans.append((cy, lx, rx))
+
+        for ny in (cy - 1, cy + 1):
+            if 0 <= ny < height:
+                nrow = get_row(ny)
+                sub = nrow[lx:rx + 1]
+                if sub.any():
+                    starts = np.empty(sub.size, dtype=bool)
+                    starts[0] = sub[0]
+                    if sub.size > 1:
+                        starts[1:] = sub[1:] & ~sub[:-1]
+                    for offset in np.flatnonzero(starts).tolist():
+                        stack.append((lx + offset, ny))
+    return spans
 
 
 def protected_province_colors(
@@ -194,15 +217,27 @@ def fill_scalar_layer_in_province(
     if not 0 <= value <= 255:
         raise ValueError("값은 0~255 범위여야 합니다.")
 
-    province_mask = province_mask_at(provinces, x, y)
+    tr, tg, tb = province_color_at(provinces, x, y)
     target = int(layer[int(y), int(x)])
     if target == value:
         return []
-    eligible = province_mask & (layer == target)
-    coordinates = _connected_coordinates(eligible, x, y)
-    for pixel_x, pixel_y in coordinates:
-        layer[pixel_y, pixel_x] = value
-    return [[pixel_x, pixel_y, target] for pixel_x, pixel_y in coordinates]
+
+    height, width = layer.shape
+
+    def _row_mask(ry: int) -> np.ndarray:
+        p_row = provinces[ry]
+        m = layer[ry] == target
+        m &= p_row[:, 0] == tr
+        m &= p_row[:, 1] == tg
+        m &= p_row[:, 2] == tb
+        return m
+
+    spans = _scanline_connected_spans(height, width, x, y, _row_mask)
+    changed: list[list[int]] = []
+    for cy, lx, rx in spans:
+        layer[cy, lx:rx + 1] = value
+        changed.extend([px, cy, target] for px in range(lx, rx + 1))
+    return changed
 
 
 def flood_fill_rgb_connected(
@@ -216,14 +251,21 @@ def flood_fill_rgb_connected(
     if target == values:
         return target, []
 
-    eligible = province_mask_at(provinces, x, y)
-    coordinates = _connected_coordinates(eligible, x, y)
+    tr, tg, tb = target
+    height, width = provinces.shape[:2]
+
+    def _row_mask(ry: int) -> np.ndarray:
+        p_row = provinces[ry]
+        m = p_row[:, 0] == tr
+        m &= p_row[:, 1] == tg
+        m &= p_row[:, 2] == tb
+        return m
+
+    spans = _scanline_connected_spans(height, width, x, y, _row_mask)
     changed: list[list[int]] = []
-    for pixel_x, pixel_y in coordinates:
-        provinces[pixel_y, pixel_x, :3] = values
-        changed.append([
-            pixel_x, pixel_y, target[0], target[1], target[2]
-        ])
+    for cy, lx, rx in spans:
+        provinces[cy, lx:rx + 1, :3] = values
+        changed.extend([px, cy, tr, tg, tb] for px in range(lx, rx + 1))
     return target, changed
 
 
