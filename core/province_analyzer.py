@@ -17,16 +17,18 @@ from .definitions import Province, TerrainCategory
 
 
 def rgb_to_int(arr_or_rgb) -> np.ndarray | int:
-    """RGB(N,3) ndarray 또는 (r,g,b) 튜플을 int32로 패킹."""
+    """RGB(..., 3) ndarray 또는 (r,g,b) 튜플을 단일 int32 버퍼로 인플레이스 패킹."""
     if isinstance(arr_or_rgb, tuple):
         r, g, b = arr_or_rgb
         return (int(r) << 16) | (int(g) << 8) | int(b)
     arr = arr_or_rgb
-    return (
-        arr[..., 0].astype(np.int32) << 16
-        | arr[..., 1].astype(np.int32) << 8
-        | arr[..., 2].astype(np.int32)
-    )
+    out = np.empty(arr.shape[:-1], dtype=np.int32)
+    out[:] = arr[..., 0]
+    out <<= 8
+    out |= arr[..., 1]
+    out <<= 8
+    out |= arr[..., 2]
+    return out
 
 
 def int_to_rgb(n: int) -> tuple[int, int, int]:

@@ -33,10 +33,13 @@ def parse_victory_points(source: str) -> list[dict]:
 
 
 def _pack_rgb_uint32(pixels: np.ndarray) -> np.ndarray:
-    packed = pixels[:, :, 0].astype(np.uint32) << 16
-    packed |= pixels[:, :, 1].astype(np.uint32) << 8
-    packed |= pixels[:, :, 2].astype(np.uint32)
-    return packed
+    out = np.empty(pixels.shape[:2], dtype=np.uint32)
+    out[:] = pixels[:, :, 0]
+    out <<= 8
+    out |= pixels[:, :, 1]
+    out <<= 8
+    out |= pixels[:, :, 2]
+    return out
 
 
 def anchor_victory_points(
