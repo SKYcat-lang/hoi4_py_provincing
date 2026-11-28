@@ -299,97 +299,117 @@ def smooth_heightmap_coast(
     ramp_strength = max(0.01, min(1.0, float(strength)))
 
     province_definitions = tuple(province_definitions)
-    definitions_by_rgb = {
-        province.rgb: province for province in province_definitions
-    }
-    water_rgb = province_color_at(provinces, x, y)
-    water_province = definitions_by_rgb.get(water_rgb)
+    wr, wg, wb = province_color_at(provinces, x, y)
+    water_rgb = (wr, wg, wb)
+    water_province = next(
+        (p for p in province_definitions if p.r == wr and p.g == wg and p.b == wb),
+        None,
+    )
     if water_province is None:
         raise ValueError("definition.csv에 등록되지 않은 프로빈스입니다.")
     if water_province.type not in {"sea", "lake"}:
         raise ValueError("수변 다듬기 도구로 바다 또는 호수 프로빈스를 클릭하세요.")
 
     rgb = provinces[..., :3]
-    water_mask = np.all(rgb == water_rgb, axis=2)
+    water_full = rgb[..., 0] == wr
+    water_full &= rgb[..., 1] == wg
+    water_full &= rgb[..., 2] == wb
 
-    # Pixels on the land side of the selected water/land boundary.
-    touches_water = np.zeros((height, map_width), dtype=bool)
+    wy_indices = np.flatnonzero(water_full.any(axis=1))
+    wy0, wy1 = int(wy_indices[0]), int(wy_indices[-1])
+    wx_indices = np.flatnonzero(water_full[wy0:wy1 + 1].any(axis=0))
+    wx0, wx1 = int(wx_indices[0]), int(wx_indices[-1])
+
+    pad = ramp_width + 1
+    ry0 = max(0, wy0 - pad)
+    ry1 = min(height, wy1 + 1 + pad)
+    rx0 = max(0, wx0 - pad)
+    rx1 = min(map_width, wx1 + 1 + pad)
+
+    water_mask = water_full[ry0:ry1, rx0:rx1]
+    roi_rgb = rgb[ry0:ry1, rx0:rx1]
+    roi_hm = heightmap[ry0:ry1, rx0:rx1]
+    roi_h, roi_w = water_mask.shape
+
+    land_id_by_packed = {
+        (p.r << 16) | (p.g << 8) | p.b: p.id
+        for p in province_definitions
+        if p.type == "land"
+    }
+    if not land_id_by_packed:
+        med = int(np.median(roi_hm[water_mask]))
+        return {
+            "changedPixels": [],
+            "seaProvinceId": water_province.id,
+            "waterProvinceId": water_province.id,
+            "waterType": water_province.type,
+            "adjacentProvinceIds": [],
+            "seaLevel": med,
+            "waterLevel": med,
+            "width": ramp_width,
+        }
+
+    # Pixels on the land side of the selected water/land boundary (inside ROI).
+    touches_water = np.zeros((roi_h, roi_w), dtype=bool)
     touches_water[1:, :] |= water_mask[:-1, :]
     touches_water[:-1, :] |= water_mask[1:, :]
     touches_water[:, 1:] |= water_mask[:, :-1]
     touches_water[:, :-1] |= water_mask[:, 1:]
 
-    packed = (
-        (rgb[..., 0].astype(np.uint32) << 16)
-        | (rgb[..., 1].astype(np.uint32) << 8)
-        | rgb[..., 2].astype(np.uint32)
-    )
-    land_keys = np.fromiter(
-        (
-            (province.r << 16) | (province.g << 8) | province.b
-            for province in province_definitions
-            if province.type == "land"
-        ),
-        dtype=np.uint32,
-    )
-    if not land_keys.size:
-        return {
-            "changedPixels": [],
-            "seaProvinceId": water_province.id,
-            "waterProvinceId": water_province.id,
-            "waterType": water_province.type,
-            "adjacentProvinceIds": [],
-            "seaLevel": int(np.median(heightmap[water_mask])),
-            "waterLevel": int(np.median(heightmap[water_mask])),
-            "width": ramp_width,
-        }
+    roi_packed = np.empty((roi_h, roi_w), dtype=np.uint32)
+    roi_packed[:] = roi_rgb[..., 0]
+    roi_packed <<= 8
+    roi_packed |= roi_rgb[..., 1]
+    roi_packed <<= 8
+    roi_packed |= roi_rgb[..., 2]
 
-    is_land = np.isin(packed, land_keys)
+    roi_unique, roi_inv = np.unique(roi_packed, return_inverse=True)
+    u_is_land = np.fromiter(
+        (int(k) in land_id_by_packed for k in roi_unique.tolist()),
+        dtype=bool,
+        count=roi_unique.size,
+    )
+    is_land = u_is_land[roi_inv].reshape(roi_h, roi_w)
     boundary = touches_water & is_land
-    adjacent_keys = np.unique(packed[boundary])
+    adjacent_keys = np.unique(roi_packed[boundary])
     if not adjacent_keys.size:
+        med = int(np.median(roi_hm[water_mask]))
         return {
             "changedPixels": [],
             "seaProvinceId": water_province.id,
             "waterProvinceId": water_province.id,
             "waterType": water_province.type,
             "adjacentProvinceIds": [],
-            "seaLevel": int(np.median(heightmap[water_mask])),
-            "waterLevel": int(np.median(heightmap[water_mask])),
+            "seaLevel": med,
+            "waterLevel": med,
             "width": ramp_width,
         }
 
-    allowed = np.isin(packed, adjacent_keys)
-    adjacent_key_set = {int(value) for value in adjacent_keys}
-    adjacent_ids = sorted(
-        province.id
-        for province in province_definitions
-        if province.type == "land"
-        and ((province.r << 16) | (province.g << 8) | province.b)
-        in adjacent_key_set
-    )
+    u_allowed = np.isin(roi_unique, adjacent_keys)
+    allowed = u_allowed[roi_inv].reshape(roi_h, roi_w)
+    adjacent_ids = sorted(land_id_by_packed[int(value)] for value in adjacent_keys.tolist())
 
     # Use the local coastal water height where possible.  It follows custom
     # maps whose sea level differs from vanilla's usual value of 95.
-    touches_land = np.zeros((height, map_width), dtype=bool)
+    touches_land = np.zeros((roi_h, roi_w), dtype=bool)
     touches_land[1:, :] |= is_land[:-1, :]
     touches_land[:-1, :] |= is_land[1:, :]
     touches_land[:, 1:] |= is_land[:, :-1]
     touches_land[:, :-1] |= is_land[:, 1:]
     water_edge = water_mask & touches_land
     water_samples = (
-        heightmap[water_edge] if np.any(water_edge) else heightmap[water_mask]
+        roi_hm[water_edge] if np.any(water_edge) else roi_hm[water_mask]
     )
     water_level = int(np.median(water_samples))
     # The editor's shoreline target is 94. Strength behaves like brush
     # opacity, allowing repeated manual passes toward that target.
     shore_height = 94
 
-    distance = np.full((height, map_width), -1, dtype=np.int16)
+    distance = np.full((roi_h, roi_w), -1, dtype=np.int16)
     frontier = boundary.copy()
     distance[frontier] = 0
     for step in range(1, ramp_width):
-        expanded = np.zeros((height, map_width), dtype=bool)
+        expanded = np.zeros((roi_h, roi_w), dtype=bool)
         expanded[1:, :] |= frontier[:-1, :]
         expanded[:-1, :] |= frontier[1:, :]
         expanded[:, 1:] |= frontier[:, :-1]
@@ -399,22 +419,34 @@ def smooth_heightmap_coast(
             break
         distance[frontier] = step
 
+    steps_arr = np.arange(ramp_width, dtype=np.float64)
+    progress_arr = steps_arr / ramp_width
+    influences = (
+        1.0 - progress_arr * progress_arr * (3.0 - 2.0 * progress_arr)
+    ) * ramp_strength
+
     band_y, band_x = np.where(distance >= 0)
     changed: list[list[int]] = []
-    for pixel_y, pixel_x in zip(band_y.tolist(), band_x.tolist()):
-        step = int(distance[pixel_y, pixel_x])
-        # Smoothstep falloff: strongest at the shore and approaches zero at
-        # the outer edge, so the generated ramp joins existing relief softly.
-        progress = step / ramp_width
-        influence = (1.0 - progress * progress * (3.0 - 2.0 * progress))
-        influence *= ramp_strength
-        old_value = int(heightmap[pixel_y, pixel_x])
-        new_value = int(round(old_value + (shore_height - old_value) * influence))
-        new_value = max(0, min(255, new_value))
-        if new_value == old_value:
-            continue
-        heightmap[pixel_y, pixel_x] = new_value
-        changed.append([pixel_x, pixel_y, old_value, new_value])
+    if band_y.size:
+        old_vals = roi_hm[band_y, band_x]
+        old_f = old_vals.astype(np.float64)
+        inf = influences[distance[band_y, band_x]]
+        new_vals = np.clip(
+            np.rint(old_f + (shore_height - old_f) * inf), 0, 255
+        ).astype(np.uint8)
+        diff = new_vals != old_vals
+        if np.any(diff):
+            by = band_y[diff]
+            bx = band_x[diff]
+            ov_list = old_vals[diff].tolist()
+            nv_list = new_vals[diff].tolist()
+            roi_hm[by, bx] = new_vals[diff]
+            gx_list = (bx + rx0).tolist()
+            gy_list = (by + ry0).tolist()
+            changed = [
+                [gx_list[i], gy_list[i], ov_list[i], nv_list[i]]
+                for i in range(len(gx_list))
+            ]
 
     return {
         "changedPixels": changed,
