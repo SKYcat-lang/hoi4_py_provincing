@@ -8,7 +8,6 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
-from .building_pixels import ProvincePixelIndex
 from .definitions import Province, StateInfo
 from .map_loader import load_definition_csv, load_provinces_bmp, load_state_files
 from .pdx_assets import AssetBlock, AssetFiles, parse_asset
@@ -42,6 +41,82 @@ def _pack_rgb_uint32(pixels: np.ndarray) -> np.ndarray:
     return out
 
 
+def _resolve_nearest_pixels_runs(
+    provinces_arr: np.ndarray,
+    rgb_keys: list[int],
+) -> dict[int, tuple[float, float]]:
+    """수평 런 압축 + 구간 클램핑으로 대상 프로빈스들의 중심 최근접 픽셀을 O(runs)로 산출."""
+    if not rgb_keys:
+        return {}
+    h, w = provinces_arr.shape[:2]
+    if h == 0 or w == 0:
+        return {}
+
+    packed = _pack_rgb_uint32(provinces_arr)
+    starts = np.ones((h, w), dtype=np.bool_)
+    if w > 1:
+        starts[:, 1:] = packed[:, 1:] != packed[:, :-1]
+    offsets = np.flatnonzero(starts)
+    lengths = np.diff(np.append(offsets, h * w))
+    run_colors = packed.ravel()[offsets]
+    del packed, starts
+
+    present_lut = np.zeros(1 << 24, dtype=np.bool_)
+    keys_arr = np.asarray(rgb_keys, dtype=np.uint32)
+    present_lut[keys_arr] = True
+    hit_idx = np.flatnonzero(present_lut[run_colors])
+    del present_lut
+    if hit_idx.size == 0:
+        return {}
+
+    key_to_grp = {k: i for i, k in enumerate(rgb_keys)}
+    hit_colors = run_colors[hit_idx].tolist()
+    hit_groups = np.fromiter((key_to_grp[c] for c in hit_colors), dtype=np.int32, count=len(hit_colors))
+    hit_offsets = offsets[hit_idx]
+    hit_lengths = lengths[hit_idx]
+    hit_rows, hit_cols = np.divmod(hit_offsets, w)
+
+    K = len(rgb_keys)
+    fl = hit_lengths.astype(np.float64)
+    fr = hit_rows.astype(np.float64)
+    fc = hit_cols.astype(np.float64)
+
+    counts = np.bincount(hit_groups, weights=fl, minlength=K)
+    sum_x = np.bincount(hit_groups, weights=fl * fc + fl * (fl - 1.0) * 0.5, minlength=K)
+    sum_y = np.bincount(hit_groups, weights=fl * fr, minlength=K)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cx_arr = sum_x / counts
+        cy_arr = sum_y / counts
+
+    # 각 수평 런 [col, col + len - 1]에서 cx에 가장 가까운 정수 픽셀 후보 평가 (동률 시 작은 (row, col) 우선)
+    run_cx = cx_arr[hit_groups]
+    run_cy = cy_arr[hit_groups]
+    col_end = hit_cols + hit_lengths - 1
+    x0 = np.clip(np.floor(run_cx).astype(np.int64), hit_cols, col_end)
+    x1 = np.clip(x0 + 1, hit_cols, col_end)
+    d0 = (x0 - run_cx) ** 2 + (fr - run_cy) ** 2
+    d1 = (x1 - run_cx) ** 2 + (fr - run_cy) ** 2
+    best_run_x = np.where(d1 < d0, x1, x0)
+    best_run_d2 = np.where(d1 < d0, d1, d0)
+
+    # hit_idx는 이미 오름차순(row-major 순서)이므로 그룹 내 첫 최소값을 선택하면 np.argmin과 동일
+    best_d2_by_grp: dict[int, float] = {}
+    best_xy_by_grp: dict[int, tuple[float, float]] = {}
+    for g, r_val, bx_val, d2_val in zip(
+        hit_groups.tolist(),
+        hit_rows.tolist(),
+        best_run_x.tolist(),
+        best_run_d2.tolist(),
+    ):
+        prev = best_d2_by_grp.get(g)
+        if prev is None or d2_val < prev:
+            best_d2_by_grp[g] = d2_val
+            best_xy_by_grp[g] = (float(bx_val) + 0.5, float(r_val) + 0.5)
+
+    return {rgb_keys[g]: xy for g, xy in best_xy_by_grp.items()}
+
+
 def anchor_victory_points(
     records_by_province: dict[int, dict],
     provinces: list[Province],
@@ -49,13 +124,13 @@ def anchor_victory_points(
     disk_provinces_arr: Optional[np.ndarray] = None,
 ) -> tuple[list[dict], list[int]]:
     """Anchor victory point records onto province pixels in memory."""
-    pixel_index = ProvincePixelIndex(_pack_rgb_uint32(provinces_arr))
-    disk_pixel_index: Optional[ProvincePixelIndex] = None
     provinces_by_id = {province.id: province for province in provinces}
+    sorted_items = sorted(records_by_province.items())
 
-    markers: list[dict] = []
+    valid_items: list[tuple[int, dict, int]] = []
     missing: list[int] = []
-    for province_id, record in sorted(records_by_province.items()):
+    seen_keys: dict[int, None] = {}
+    for province_id, record in sorted_items:
         if record['value'] == 0:
             continue
         province = provinces_by_id.get(province_id)
@@ -63,27 +138,42 @@ def anchor_victory_points(
             missing.append(province_id)
             continue
         rgb_key = (province.r << 16) | (province.g << 8) | province.b
-        rows, columns = pixel_index.pixels(rgb_key)
+        seen_keys[rgb_key] = None
+        valid_items.append((province_id, record, rgb_key))
+
+    if not valid_items:
+        return [], sorted(missing)
+
+    live_coords = _resolve_nearest_pixels_runs(provinces_arr, list(seen_keys.keys()))
+
+    disk_coords: dict[int, tuple[float, float]] = {}
+    if disk_provinces_arr is not None and disk_provinces_arr.shape == provinces_arr.shape:
+        erased_keys = [rgb_key for _pid, _rec, rgb_key in valid_items if rgb_key not in live_coords]
+        if erased_keys:
+            disk_coords = _resolve_nearest_pixels_runs(
+                disk_provinces_arr, list(dict.fromkeys(erased_keys))
+            )
+
+    markers: list[dict] = []
+    for province_id, record, rgb_key in valid_items:
+        xy = live_coords.get(rgb_key)
         erased = False
-        if not rows.size and disk_provinces_arr is not None and disk_provinces_arr.shape == provinces_arr.shape:
-            if disk_pixel_index is None:
-                disk_pixel_index = ProvincePixelIndex(_pack_rgb_uint32(disk_provinces_arr))
-            rows, columns = disk_pixel_index.pixels(rgb_key)
-            if rows.size:
+        if xy is None and disk_coords:
+            xy = disk_coords.get(rgb_key)
+            if xy is not None:
                 erased = True
-        if not rows.size:
+        if xy is None:
             missing.append(province_id)
             continue
-        # The nearest actual pixel keeps concave provinces and islands on land.
-        nearest = int(np.argmin((columns - columns.mean()) ** 2 + (rows - rows.mean()) ** 2))
         marker = {
             **record,
-            'x': float(columns[nearest]) + 0.5,
-            'y': float(rows[nearest]) + 0.5,
+            'x': xy[0],
+            'y': xy[1],
         }
         if erased:
             marker['erased'] = True
         markers.append(marker)
+    missing.sort()
     return markers, missing
 
 
