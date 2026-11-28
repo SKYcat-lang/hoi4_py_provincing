@@ -6899,38 +6899,87 @@ window.addEventListener('pywebviewready', () => {
       if (!trigger || !drawer || !dot) continue;
 
       let [hue, sat, val] = rgbToHsv(...state[cfg.stateKey]);
+      let built = false;
+      let svWrap, svCanvas, svCtx, cursor, hueInput, rInput, gInput, bInput, hexReadout;
 
-      drawer.innerHTML = `
-        <div class="border-palette-canvas-wrap">
-          <canvas class="border-palette-sv" width="210" height="92"></canvas>
-          <span class="border-palette-cursor" aria-hidden="true"></span>
-        </div>
-        <input type="range" class="border-palette-hue" min="0" max="360" step="1"
-               value="${Math.round(hue)}" aria-label="색상 (Hue)" />
-        <div class="border-palette-presets">
-          ${presets.map(([pr, pg, pb]) => {
-            const hex = rgbToHex([pr, pg, pb]).toUpperCase();
-            return `<button type="button" class="border-preset-swatch" data-rgb="${pr},${pg},${pb}" style="background:${hex}" title="${hex}"></button>`;
-          }).join('')}
-          <button type="button" class="border-color-reset" title="기본 색상으로 복원">기본값</button>
-        </div>
-        <div class="border-rgb-inputs">
-          <label>R<input type="number" data-ch="0" min="0" max="255" step="1" /></label>
-          <label>G<input type="number" data-ch="1" min="0" max="255" step="1" /></label>
-          <label>B<input type="number" data-ch="2" min="0" max="255" step="1" /></label>
-          <span class="rgb-text border-hex-readout"></span>
-        </div>
-      `;
+      function ensureBuilt() {
+        if (built) return;
+        built = true;
+        drawer.innerHTML = `
+          <div class="border-palette-canvas-wrap">
+            <canvas class="border-palette-sv" width="210" height="92"></canvas>
+            <span class="border-palette-cursor" aria-hidden="true"></span>
+          </div>
+          <input type="range" class="border-palette-hue" min="0" max="360" step="1"
+                 value="${Math.round(hue)}" aria-label="색상 (Hue)" />
+          <div class="border-palette-presets">
+            ${presets.map(([pr, pg, pb]) => {
+              const hex = rgbToHex([pr, pg, pb]).toUpperCase();
+              return `<button type="button" class="border-preset-swatch" data-rgb="${pr},${pg},${pb}" style="background:${hex}" title="${hex}"></button>`;
+            }).join('')}
+            <button type="button" class="border-color-reset" title="기본 색상으로 복원">기본값</button>
+          </div>
+          <div class="border-rgb-inputs">
+            <label>R<input type="number" data-ch="0" min="0" max="255" step="1" /></label>
+            <label>G<input type="number" data-ch="1" min="0" max="255" step="1" /></label>
+            <label>B<input type="number" data-ch="2" min="0" max="255" step="1" /></label>
+            <span class="rgb-text border-hex-readout"></span>
+          </div>
+        `;
+        svWrap = drawer.querySelector('.border-palette-canvas-wrap');
+        svCanvas = drawer.querySelector('.border-palette-sv');
+        svCtx = svCanvas.getContext('2d');
+        cursor = drawer.querySelector('.border-palette-cursor');
+        hueInput = drawer.querySelector('.border-palette-hue');
+        rInput = drawer.querySelector('input[data-ch="0"]');
+        gInput = drawer.querySelector('input[data-ch="1"]');
+        bInput = drawer.querySelector('input[data-ch="2"]');
+        hexReadout = drawer.querySelector('.border-hex-readout');
 
-      const svWrap = drawer.querySelector('.border-palette-canvas-wrap');
-      const svCanvas = drawer.querySelector('.border-palette-sv');
-      const svCtx = svCanvas.getContext('2d');
-      const cursor = drawer.querySelector('.border-palette-cursor');
-      const hueInput = drawer.querySelector('.border-palette-hue');
-      const rInput = drawer.querySelector('input[data-ch="0"]');
-      const gInput = drawer.querySelector('input[data-ch="1"]');
-      const bInput = drawer.querySelector('input[data-ch="2"]');
-      const hexReadout = drawer.querySelector('.border-hex-readout');
+        let draggingSv = false;
+        svWrap.addEventListener('pointerdown', event => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          draggingSv = true;
+          svWrap.setPointerCapture?.(event.pointerId);
+          pickFromPointer(event);
+        });
+        svWrap.addEventListener('pointermove', event => {
+          if (!draggingSv) return;
+          pickFromPointer(event);
+        });
+        const endSvDrag = event => {
+          if (!draggingSv) return;
+          draggingSv = false;
+          svWrap.releasePointerCapture?.(event.pointerId);
+        };
+        svWrap.addEventListener('pointerup', endSvDrag);
+        svWrap.addEventListener('pointercancel', endSvDrag);
+
+        hueInput.addEventListener('input', () => {
+          hue = Math.max(0, Math.min(360, Number(hueInput.value) || 0));
+          if (sat < 0.02 && val > 0.98) sat = 1;
+          applyRgb(hsvToRgb(hue, sat, val), false);
+        });
+
+        for (const numInput of [rInput, gInput, bInput]) {
+          numInput.addEventListener('input', () => {
+            applyRgb([rInput.value, gInput.value, bInput.value], true);
+          });
+        }
+
+        drawer.addEventListener('click', event => {
+          const swatch = event.target.closest('.border-preset-swatch');
+          if (swatch && swatch.dataset.rgb) {
+            const parts = swatch.dataset.rgb.split(',').map(Number);
+            applyRgb(parts, true);
+            return;
+          }
+          if (event.target.closest('.border-color-reset')) {
+            applyRgb(cfg.defaultRgb.slice(), true);
+          }
+        });
+      }
 
       function drawSvSquare() {
         const w = svCanvas.width, h = svCanvas.height;
@@ -6950,6 +6999,9 @@ window.addEventListener('pywebviewready', () => {
       }
 
       function syncUi(rgb, updateHsv = true) {
+        const hex = rgbToHex(rgb).toUpperCase();
+        dot.style.background = hex;
+        if (!built) return;
         if (updateHsv) {
           const [nh, ns, nv] = rgbToHsv(rgb[0], rgb[1], rgb[2]);
           if (ns > 1e-4) hue = nh;
@@ -6960,8 +7012,6 @@ window.addEventListener('pywebviewready', () => {
         drawSvSquare();
         cursor.style.left = `${(sat * 100).toFixed(1)}%`;
         cursor.style.top = `${((1 - val) * 100).toFixed(1)}%`;
-        const hex = rgbToHex(rgb).toUpperCase();
-        dot.style.background = hex;
         rInput.value = String(rgb[0]);
         gInput.value = String(rgb[1]);
         bInput.value = String(rgb[2]);
@@ -6987,50 +7037,6 @@ window.addEventListener('pywebviewready', () => {
         applyRgb(hsvToRgb(hue, sat, val), false);
       }
 
-      let draggingSv = false;
-      svWrap.addEventListener('pointerdown', event => {
-        if (event.button !== 0) return;
-        event.preventDefault();
-        draggingSv = true;
-        svWrap.setPointerCapture?.(event.pointerId);
-        pickFromPointer(event);
-      });
-      svWrap.addEventListener('pointermove', event => {
-        if (!draggingSv) return;
-        pickFromPointer(event);
-      });
-      const endSvDrag = event => {
-        if (!draggingSv) return;
-        draggingSv = false;
-        svWrap.releasePointerCapture?.(event.pointerId);
-      };
-      svWrap.addEventListener('pointerup', endSvDrag);
-      svWrap.addEventListener('pointercancel', endSvDrag);
-
-      hueInput.addEventListener('input', () => {
-        hue = Math.max(0, Math.min(360, Number(hueInput.value) || 0));
-        if (sat < 0.02 && val > 0.98) sat = 1; // 흰색 상태에서 색상환 조작 시 즉시 색 반영
-        applyRgb(hsvToRgb(hue, sat, val), false);
-      });
-
-      for (const numInput of [rInput, gInput, bInput]) {
-        numInput.addEventListener('input', () => {
-          applyRgb([rInput.value, gInput.value, bInput.value], true);
-        });
-      }
-
-      drawer.addEventListener('click', event => {
-        const swatch = event.target.closest('.border-preset-swatch');
-        if (swatch && swatch.dataset.rgb) {
-          const parts = swatch.dataset.rgb.split(',').map(Number);
-          applyRgb(parts, true);
-          return;
-        }
-        if (event.target.closest('.border-color-reset')) {
-          applyRgb(cfg.defaultRgb.slice(), true);
-        }
-      });
-
       trigger.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
@@ -7038,10 +7044,13 @@ window.addEventListener('pywebviewready', () => {
         closeAllDrawers(cfg.kind);
         drawer.hidden = !opening;
         trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
-        if (opening) syncUi(state[cfg.stateKey], true);
+        if (opening) {
+          ensureBuilt();
+          syncUi(state[cfg.stateKey], true);
+        }
       });
 
-      syncUi(state[cfg.stateKey], true);
+      syncUi(state[cfg.stateKey], false);
       controllers.set(cfg.kind, { trigger, drawer });
     }
 

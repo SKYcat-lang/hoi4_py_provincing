@@ -4,11 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-import webview
-
-from .building_definitions import discover_game_root, load_building_templates
-from .building_editor import BuildingEditor, BuildingMap
-from .building_models import BuildingModels
+from .building_definitions import discover_game_root
 
 
 class BuildingApi:
@@ -17,6 +13,9 @@ class BuildingApi:
             raise ValueError('먼저 맵을 불러오세요.')
 
     def load_buildings(self, game_root: str = '') -> dict:
+        from .building_definitions import load_building_templates
+        from .building_editor import BuildingEditor, BuildingMap
+        from .building_models import BuildingModels
         with self._lock:
             try:
                 self._require_building_map()
@@ -67,6 +66,7 @@ class BuildingApi:
 
     def pick_building_game_root(self) -> dict:
         try:
+            import webview
             result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
             if not result:
                 return {'ok': False, 'cancelled': True}
@@ -111,6 +111,7 @@ class BuildingApi:
             try:
                 if self._building_editor is None:
                     return {'ok': True, 'dirty': False}
+                from .building_editor import BuildingMap
                 self._require_building_map()
                 self._building_editor.geometry = BuildingMap(
                     self.provinces_arr, self.provinces, self.assignments, self.heightmap_arr,
@@ -124,6 +125,7 @@ class BuildingApi:
     def _save_buildings_with_map(self):
         if self._building_editor is None or not self._building_editor.document.dirty:
             return False
+        from .building_editor import BuildingMap
         self._building_editor.geometry = BuildingMap(
             self.provinces_arr, self.provinces, self.assignments, self.heightmap_arr,
         )

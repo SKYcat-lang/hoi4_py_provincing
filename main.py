@@ -14,7 +14,6 @@ from typing import Optional
 
 import numpy as np
 from PIL import Image
-import webview
 
 from core.color_pool import ColorPool
 from core.building_api import BuildingApi
@@ -276,6 +275,7 @@ class Api(BuildingApi):
 
     def pick_victory_point_game_root(self, source: str = 'vanilla') -> dict:
         try:
+            import webview
             result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
             if not result:
                 return {'ok': False, 'cancelled': True}
@@ -286,6 +286,7 @@ class Api(BuildingApi):
     def pick_map_folder(self) -> dict:
         """폴더 선택 다이얼로그를 띄운다."""
         try:
+            import webview
             window = webview.windows[0] if webview.windows else None
             if window is None:
                 return {"ok": False, "error": "윈도우가 아직 준비되지 않았습니다."}
@@ -1207,6 +1208,7 @@ class Api(BuildingApi):
             return {"ok": False, "error": "맵이 로드되지 않았습니다."}
 
         try:
+            import webview
             window = webview.windows[0] if webview.windows else None
             if window is None:
                 return {"ok": False, "error": "윈도우가 준비되지 않았습니다."}
@@ -2752,6 +2754,7 @@ class Api(BuildingApi):
 
 
 def main() -> None:
+    import webview
     api = Api()
     window = webview.create_window(
         title="HOI4 Province Painter",
