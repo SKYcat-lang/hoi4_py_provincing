@@ -58,24 +58,25 @@ def compute_absorption_map(
     if disk_arr.shape != cur_arr.shape:
         return {}
 
-    by_rgb = {p.rgb: p.id for p in provinces}
-
-    # 1) 현재 BMP에서 살아 있는 RGB 집합
-    cur_packed = (
-        cur_arr[..., 0].astype(np.int32) << 16
-        | cur_arr[..., 1].astype(np.int32) << 8
-        | cur_arr[..., 2].astype(np.int32)
-    )
-    cur_alive_packed = set(int(v) for v in np.unique(cur_packed).tolist())
-
-    # 2) 디스크 BMP의 모든 RGB 집합 (변경된 픽셀만 보면 사라진 RGB 검출 가능)
-    diff_mask = (
-        (disk_arr[..., 0] != cur_arr[..., 0])
-        | (disk_arr[..., 1] != cur_arr[..., 1])
-        | (disk_arr[..., 2] != cur_arr[..., 2])
-    )
+    # 1) 디스크 vs 현재 변경된 픽셀 먼저 확인 (변경 없으면 즉시 종료)
+    diff_mask = disk_arr[..., 0] != cur_arr[..., 0]
+    diff_mask |= disk_arr[..., 1] != cur_arr[..., 1]
+    diff_mask |= disk_arr[..., 2] != cur_arr[..., 2]
     if not diff_mask.any():
         return {}
+
+    by_rgb = {p.rgb: p.id for p in provinces}
+
+    # 2) 현재 BMP에서 살아 있는 RGB 24비트 불리언 테이블 (np.unique 정렬 제거)
+    cur_packed = np.empty(cur_arr.shape[:2], dtype=np.int32)
+    cur_packed[:] = cur_arr[..., 0]
+    cur_packed <<= 8
+    cur_packed |= cur_arr[..., 1]
+    cur_packed <<= 8
+    cur_packed |= cur_arr[..., 2]
+    cur_alive = np.zeros(1 << 24, dtype=np.bool_)
+    cur_alive[cur_packed.ravel()] = True
+    del cur_packed
 
     disk_changed = disk_arr[diff_mask]
     cur_changed = cur_arr[diff_mask]
@@ -106,7 +107,7 @@ def compute_absorption_map(
 
     for disk_p, cur_counts in disk_to_cur.items():
         # 사라졌는가? = 현재 BMP에 단 1픽셀도 없음
-        if disk_p in cur_alive_packed:
+        if cur_alive[disk_p]:
             continue
         # 흡수자 후보 중 픽셀 수 가장 많은 것
         # invalid 슬롯(0,0,0)은 흡수자로 부적합

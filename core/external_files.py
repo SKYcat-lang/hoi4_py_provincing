@@ -22,6 +22,7 @@ core/delete.py가 {removed_id: absorber_id} 사전을 만들면,
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 from typing import Iterable, Optional
@@ -832,17 +833,40 @@ def apply_to_dir(
     pattern_suffix: str,
     handler,
     *args,
+    quick_bytes_re: Optional[re.Pattern[bytes]] = None,
 ) -> dict:
     """dir_path 아래 *.{pattern_suffix} 파일 모두에 handler를 적용해 합계 리턴."""
     out = {"changed": False, "removedLines": 0, "remappedTokens": 0, "modifiedFiles": []}
     if not os.path.isdir(dir_path):
         return out
-    for fname in sorted(os.listdir(dir_path)):
-        if not fname.endswith(pattern_suffix):
-            continue
-        full = os.path.join(dir_path, fname)
-        r = handler(full, *args)
-        if r.get("changed"):
+    files = [
+        os.path.join(dir_path, fname)
+        for fname in sorted(os.listdir(dir_path))
+        if fname.endswith(pattern_suffix)
+    ]
+    if not files:
+        return out
+
+    def _process_one(full: str):
+        if quick_bytes_re is not None:
+            try:
+                with open(full, "rb") as fb:
+                    raw = fb.read()
+                if not quick_bytes_re.search(raw):
+                    return full, None
+            except OSError:
+                return full, None
+        return full, handler(full, *args)
+
+    if len(files) > 16:
+        workers = min(16, (os.cpu_count() or 4) * 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_process_one, files))
+    else:
+        results = [_process_one(full) for full in files]
+
+    for full, r in results:
+        if r and r.get("changed"):
             out["changed"] = True
             out["removedLines"] += r.get("removedLines", 0)
             out["remappedTokens"] += r.get("remappedTokens", 0)
@@ -924,19 +948,32 @@ def apply_absorption_to_all(
         path = os.path.join(map_dir, "adjacencies.csv")
         record("adjacencies.csv", update_adjacencies_csv(path, absorption_map), path)
 
+    quick_bytes_re = re.compile(
+        rb"\b(?:" + b"|".join(str(i).encode("ascii") for i in sorted(removed_ids)) + rb")\b"
+    )
+
     if process_states:
         states_dir = os.path.join(mod_root, "history", "states")
-        r = apply_to_dir(states_dir, ".txt", update_state_file_blocks, absorption_map)
+        r = apply_to_dir(
+            states_dir, ".txt", update_state_file_blocks, absorption_map,
+            quick_bytes_re=quick_bytes_re,
+        )
         record("history/states/*.txt", r)
 
     if process_units:
         units_dir = os.path.join(mod_root, "history", "units")
-        r = apply_to_dir(units_dir, ".txt", update_unit_history_file, absorption_map)
+        r = apply_to_dir(
+            units_dir, ".txt", update_unit_history_file, absorption_map,
+            quick_bytes_re=quick_bytes_re,
+        )
         record("history/units/*.txt", r)
 
     if process_decisions:
         decisions_dir = os.path.join(mod_root, "common", "decisions")
-        r = apply_to_dir(decisions_dir, ".txt", update_set_province_name_in_file, absorption_map)
+        r = apply_to_dir(
+            decisions_dir, ".txt", update_set_province_name_in_file, absorption_map,
+            quick_bytes_re=quick_bytes_re,
+        )
         record("common/decisions/*.txt", r)
 
     return summary

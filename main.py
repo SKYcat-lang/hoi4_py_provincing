@@ -70,7 +70,9 @@ from core.map_saver import (
 from core.normal_map import generate_world_normal as build_world_normal
 from core.area_assignments import (
     area_file_changes,
+    area_file_changes_from_desired,
     build_area_assignments,
+    group_desired_by_area,
     pick_neighbor_area_id,
     update_area_assignment,
 )
@@ -92,7 +94,7 @@ from core.support_editors import (
     validate_river_topology as validate_river_buffer,
     validate_supply_network as validate_supply_buffer,
 )
-from core.province_analyzer import find_adjacent_colors
+from core.province_analyzer import find_adjacent_colors, rgb_to_int
 from core.province_mover import move_province_group
 from core.state_creator import create_state as create_state_files
 from core.state_ownership import parse_state_owner
@@ -556,19 +558,18 @@ class Api(BuildingApi):
         cur = self.provinces_arr
         disk = self.disk_provinces_arr
 
-        # 변경된 픽셀 마스크
-        diff = (
-            (cur[..., 0] != disk[..., 0])
-            | (cur[..., 1] != disk[..., 1])
-            | (cur[..., 2] != disk[..., 2])
-        )
-        if not diff.any():
+        # 변경된 픽셀 마스크 (인플레이스 비교로 임시 bool 버퍼 최소화)
+        diff = cur[..., 0] != disk[..., 0]
+        diff |= cur[..., 1] != disk[..., 1]
+        diff |= cur[..., 2] != disk[..., 2]
+        flat_idx = np.flatnonzero(diff)
+        del diff
+        if flat_idx.size == 0:
             self.parent_pixel_counts = {}
             return
 
-        ys, xs = np.where(diff)
-        new_pixels = cur[ys, xs]
-        old_pixels = disk[ys, xs]
+        new_pixels = cur.reshape(-1, 3)[flat_idx]
+        old_pixels = disk.reshape(-1, 3)[flat_idx]
 
         # (new_rgb, old_rgb) 쌍별 카운트 — NumPy 벡터 패킹으로 빠르게
         # 32-bit packed: r<<16 | g<<8 | b
@@ -2029,8 +2030,10 @@ class Api(BuildingApi):
         # 부모 추적을 디스크 BMP 비교로 재구성 (중간 임시 RGB 노이즈 제거)
         self._rebuild_parent_counts_from_disk()
 
+        packed = rgb_to_int(self.provinces_arr)
         new_rgbs, removed = analyze_for_save(
-            self.provinces_arr, self.terrain_arr, self.provinces, self.terrain_categories
+            self.provinces_arr, self.terrain_arr, self.provinces, self.terrain_categories,
+            packed=packed,
         )
         # 미리보기에서도 부모 상속 결과(특히 continent)를 정확히 반영
         _by_rgb_preview = {p.rgb: p for p in self.provinces}
@@ -2040,7 +2043,9 @@ class Api(BuildingApi):
             self.provinces_arr, self.terrain_arr, new_rgbs,
             self.provinces, self.terrain_categories,
             parent_rgb_resolver=_resolver_preview,
+            packed=packed,
         )
+        del packed
         return {
             "ok": True,
             "terrainDirty": self.terrain_dirty,
@@ -2086,8 +2091,10 @@ class Api(BuildingApi):
             # 디스크 RGB → 현재 RGB 직결 매핑만 반영해 정확한 부모를 식별한다.
             self._rebuild_parent_counts_from_disk()
 
+            packed = rgb_to_int(self.provinces_arr)
             new_rgbs, removed = analyze_for_save(
-                self.provinces_arr, self.terrain_arr, self.provinces, self.terrain_categories
+                self.provinces_arr, self.terrain_arr, self.provinces, self.terrain_categories,
+                packed=packed,
             )
             override_map: dict[tuple[int, int, int], str] = {}
             for key, val in type_overrides.items():
@@ -2105,12 +2112,15 @@ class Api(BuildingApi):
             def _resolver_for_build(new_rgb_tuple):
                 return self._pick_parent_province(new_rgb_tuple, _existing_by_rgb_for_build)
 
-            new_provs = build_new_provinces(
+            new_provs, adjacency = build_new_provinces(
                 self.provinces_arr, self.terrain_arr, new_rgbs,
                 self.provinces, self.terrain_categories,
                 province_type_overrides=override_map,
                 parent_rgb_resolver=_resolver_for_build,
+                packed=packed,
+                return_adjacency=True,
             )
+            del packed
 
             removed_ids = {p.id for p in removed}
 
@@ -2121,54 +2131,56 @@ class Api(BuildingApi):
                         f"보급망 규칙 위반 {len(supply_validation.get('issues', []))}건을 먼저 수정하세요."
                     )
 
-            # 1) provinces.bmp / terrain.bmp 저장
+            if self.terrain_dirty and (self.terrain_arr is None or self.terrain_palette is None):
+                raise ValueError("편집한 terrain.bmp의 인덱스 팔레트 정보가 없습니다.")
+            if self.heightmap_dirty and self.heightmap_arr is None:
+                raise ValueError("편집한 heightmap.bmp 데이터가 없습니다.")
+            if self.rivers_dirty and (self.rivers_arr is None or self.rivers_palette is None):
+                raise ValueError("편집한 rivers.bmp의 인덱스 팔레트 정보가 없습니다.")
+
+            # 1) provinces.bmp / dirty BMP / definition.csv 병렬 저장
             buildings_saved = self._save_buildings_with_map()
-            write_provinces_bmp(self.provinces_arr, self.paths.provinces_bmp)
+            all_provs = [p for p in self.provinces if p.id not in removed_ids] + new_provs
+
+            io_tasks = [
+                (write_provinces_bmp, (self.provinces_arr, self.paths.provinces_bmp)),
+                (write_definition_csv, (self.paths.definition_csv, all_provs, set())),
+            ]
             terrain_saved = False
             if self.terrain_dirty:
-                if self.terrain_arr is None or self.terrain_palette is None:
-                    raise ValueError("편집한 terrain.bmp의 인덱스 팔레트 정보가 없습니다.")
-                write_terrain_bmp(
-                    self.terrain_arr,
-                    self.paths.terrain_bmp,
-                    self.terrain_palette,
-                )
+                io_tasks.append((
+                    write_terrain_bmp,
+                    (self.terrain_arr, self.paths.terrain_bmp, self.terrain_palette),
+                ))
                 terrain_saved = True
             heightmap_saved = False
             if self.heightmap_dirty:
-                if self.heightmap_arr is None:
-                    raise ValueError("편집한 heightmap.bmp 데이터가 없습니다.")
-                write_heightmap_bmp(self.heightmap_arr, self.paths.heightmap_bmp)
+                io_tasks.append((write_heightmap_bmp, (self.heightmap_arr, self.paths.heightmap_bmp)))
                 heightmap_saved = True
             rivers_saved = False
             if self.rivers_dirty:
-                if self.rivers_arr is None or self.rivers_palette is None:
-                    raise ValueError("편집한 rivers.bmp의 인덱스 팔레트 정보가 없습니다.")
-                write_rivers_bmp(
-                    self.rivers_arr,
-                    self.paths.rivers_bmp,
-                    self.rivers_palette,
-                )
+                io_tasks.append((
+                    write_rivers_bmp,
+                    (self.rivers_arr, self.paths.rivers_bmp, self.rivers_palette),
+                ))
                 rivers_saved = True
             supply_saved = False
             if self.supply_dirty:
-                write_supply_nodes(self.paths.supply_nodes_txt, self.supply_nodes)
-                write_railways(self.paths.railways_txt, self.railways)
+                io_tasks.append((write_supply_nodes, (self.paths.supply_nodes_txt, self.supply_nodes)))
+                io_tasks.append((write_railways, (self.paths.railways_txt, self.railways)))
                 supply_saved = True
 
-            # 2) definition.csv: 새 항목 + 삭제 반영
-            all_provs = [p for p in self.provinces if p.id not in removed_ids] + new_provs
-            write_definition_csv(self.paths.definition_csv, all_provs, set())
+            with ThreadPoolExecutor(max_workers=min(len(io_tasks), 6)) as pool:
+                futs = [pool.submit(fn, *fn_args) for fn, fn_args in io_tasks]
+                for fut in futs:
+                    fut.result()
+
             self.provinces = all_provs
 
             # 3) 상태 파일 업데이트
             modified_state_files: list[str] = []
             modified_region_files: list[str] = []
 
-            # 인접 정보 (전략구역 자동 할당용)
-            adjacency = find_adjacent_colors(
-                self.provinces_arr, {p.rgb for p in new_provs}
-            )
             province_by_rgb = {p.rgb: p for p in self.provinces}
 
             # === 부모 기반 상속 ===
@@ -2180,6 +2192,7 @@ class Api(BuildingApi):
             def _resolve_parent(new_rgb_tuple):
                 return self._pick_parent_province(new_rgb_tuple, existing_by_rgb_for_inherit)
 
+            valid_state_ids = {s.id for s in self.states}
             # 새 프로빈스에 대해 다이얼로그로 명시한 매핑이 있으면 self.assignments에 반영,
             # 없으면 부모 프로빈스의 state를 자동 상속
             for p in new_provs:
@@ -2188,7 +2201,7 @@ class Api(BuildingApi):
                 if state_id is not None:
                     try:
                         sid = int(state_id)
-                        if any(s.id == sid for s in self.states):
+                        if sid in valid_state_ids:
                             self.assignments[p.id] = sid
                             continue
                     except (TypeError, ValueError):
@@ -2209,11 +2222,12 @@ class Api(BuildingApi):
                     if neighbor_state is not None:
                         self.assignments[p.id] = neighbor_state
 
-            # self.assignments 전체를 기준으로 각 state 파일을 재구성
-            # state별 현재 매핑 → 비교해서 (추가/제거) 산출
+            # self.assignments 전체를 단일 O(P) 패스로 그룹화해 각 state 파일을 재구성
+            desired_by_state = group_desired_by_area(self.assignments, removed_ids)
+            empty_set: set[int] = set()
             for state in self.states:
-                add, remove = area_file_changes(
-                    state, self.assignments, removed_ids
+                add, remove = area_file_changes_from_desired(
+                    state, desired_by_state.get(state.id, empty_set), removed_ids
                 )
                 if add or remove:
                     changed = update_state_file(state, add, remove)
@@ -2241,9 +2255,10 @@ class Api(BuildingApi):
                     self.region_assignments[p.id] = region_id
 
             # 수동 이동·할당 해제와 신규 상속 결과를 모든 전략구역 파일에 동기화한다.
+            desired_by_region = group_desired_by_area(self.region_assignments, removed_ids)
             for region in self.regions:
-                add, remove = area_file_changes(
-                    region, self.region_assignments, removed_ids
+                add, remove = area_file_changes_from_desired(
+                    region, desired_by_region.get(region.id, empty_set), removed_ids
                 )
                 if add or remove:
                     changed = update_strategic_region_file(region, add, remove)
