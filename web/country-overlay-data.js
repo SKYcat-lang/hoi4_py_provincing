@@ -162,62 +162,111 @@ function buildCountryOverlayData(mapState, { includeBorders = true, includeColor
 
   let borderSegments = null;
   if (countryIds) {
-    let segBuf = new Float32Array(16384);
+    let segBuf = new Float32Array(32768);
     let segLen = 0;
     const verticalStarts = new Int32Array(width + 1).fill(-1);
 
-    for (let y = 0; y <= height; y++) {
-      let horizontalStart = -1;
-      const row = y * width;
-      const hasAbove = y > 0;
-      const hasBelow = y < height;
-      for (let x = 0; x <= width; x++) {
-        const inX = x < width;
-        const above = hasAbove && inX ? countryIds[row - width + x] : 0;
-        const below = hasBelow && inX ? countryIds[row + x] : 0;
-        const horizontalEdge = inX && above !== below;
-        if (horizontalEdge && horizontalStart < 0) horizontalStart = x;
-        if (!horizontalEdge && horizontalStart >= 0) {
-          if (segLen + 4 > segBuf.length) {
-            const grown = new Float32Array(segBuf.length * 2);
-            grown.set(segBuf);
-            segBuf = grown;
+    const pushSeg = (x1, y1, x2, y2) => {
+      if (segLen + 4 > segBuf.length) {
+        const grown = new Float32Array(segBuf.length * 2);
+        grown.set(segBuf);
+        segBuf = grown;
+      }
+      segBuf[segLen++] = x1;
+      segBuf[segLen++] = y1;
+      segBuf[segLen++] = x2;
+      segBuf[segLen++] = y2;
+    };
+
+    if (width > 0 && height > 0) {
+      for (let y = 0; y < height; y++) {
+        let horizontalStart = -1;
+        const row = y * width;
+        const aboveRow = row - width;
+
+        // x === 0 (world seam wraps to width - 1)
+        let below = countryIds[row];
+        const above0 = y > 0 ? countryIds[aboveRow] : 0;
+        if (above0 !== below) horizontalStart = 0;
+        const left0 = countryIds[row + width - 1];
+        if (left0 !== below) {
+          if (verticalStarts[0] < 0) verticalStarts[0] = y;
+        } else if (verticalStarts[0] >= 0) {
+          pushSeg(0, verticalStarts[0], 0, y);
+          verticalStarts[0] = -1;
+        }
+        let prevBelow = below;
+
+        if (y === 0) {
+          for (let x = 1; x < width; x++) {
+            below = countryIds[row + x];
+            if (below !== 0) {
+              if (horizontalStart < 0) horizontalStart = x;
+            } else if (horizontalStart >= 0) {
+              pushSeg(horizontalStart, 0, x, 0);
+              horizontalStart = -1;
+            }
+            if (prevBelow !== below) {
+              if (verticalStarts[x] < 0) verticalStarts[x] = 0;
+            }
+            prevBelow = below;
           }
-          segBuf[segLen++] = horizontalStart;
-          segBuf[segLen++] = y;
-          segBuf[segLen++] = x;
-          segBuf[segLen++] = y;
+        } else {
+          for (let x = 1; x < width; x++) {
+            below = countryIds[row + x];
+            const above = countryIds[aboveRow + x];
+            if (above !== below) {
+              if (horizontalStart < 0) horizontalStart = x;
+            } else if (horizontalStart >= 0) {
+              pushSeg(horizontalStart, y, x, y);
+              horizontalStart = -1;
+            }
+            const vs = verticalStarts[x];
+            if (prevBelow !== below) {
+              if (vs < 0) verticalStarts[x] = y;
+            } else if (vs >= 0) {
+              pushSeg(x, vs, x, y);
+              verticalStarts[x] = -1;
+            }
+            prevBelow = below;
+          }
+        }
+
+        // x === width: flush horizontal run + world seam right edge
+        if (horizontalStart >= 0) {
+          pushSeg(horizontalStart, y, width, y);
+        }
+        const rightSeam = countryIds[row];
+        const vsW = verticalStarts[width];
+        if (prevBelow !== rightSeam) {
+          if (vsW < 0) verticalStarts[width] = y;
+        } else if (vsW >= 0) {
+          pushSeg(width, vsW, width, y);
+          verticalStarts[width] = -1;
+        }
+      }
+
+      // y === height: bottom map edge + flush any open vertical segments
+      let horizontalStart = -1;
+      const lastRow = (height - 1) * width;
+      for (let x = 0; x < width; x++) {
+        if (countryIds[lastRow + x] !== 0) {
+          if (horizontalStart < 0) horizontalStart = x;
+        } else if (horizontalStart >= 0) {
+          pushSeg(horizontalStart, height, x, height);
           horizontalStart = -1;
         }
-        if (hasBelow) {
-          const left = countryIds[row + (x === 0 ? width - 1 : x - 1)];
-          const right = countryIds[row + (x === width ? 0 : x)];
-          const verticalEdge = left !== right;
-          if (verticalEdge && verticalStarts[x] < 0) verticalStarts[x] = y;
-          if (!verticalEdge && verticalStarts[x] >= 0) {
-            if (segLen + 4 > segBuf.length) {
-              const grown = new Float32Array(segBuf.length * 2);
-              grown.set(segBuf);
-              segBuf = grown;
-            }
-            segBuf[segLen++] = x;
-            segBuf[segLen++] = verticalStarts[x];
-            segBuf[segLen++] = x;
-            segBuf[segLen++] = y;
-            verticalStarts[x] = -1;
-          }
-        } else if (verticalStarts[x] >= 0) {
-          if (segLen + 4 > segBuf.length) {
-            const grown = new Float32Array(segBuf.length * 2);
-            grown.set(segBuf);
-            segBuf = grown;
-          }
-          segBuf[segLen++] = x;
-          segBuf[segLen++] = verticalStarts[x];
-          segBuf[segLen++] = x;
-          segBuf[segLen++] = y;
+        const vs = verticalStarts[x];
+        if (vs >= 0) {
+          pushSeg(x, vs, x, height);
           verticalStarts[x] = -1;
         }
+      }
+      if (horizontalStart >= 0) {
+        pushSeg(horizontalStart, height, width, height);
+      }
+      if (verticalStarts[width] >= 0) {
+        pushSeg(width, verticalStarts[width], width, height);
       }
     }
     borderSegments = segBuf.slice(0, segLen);
