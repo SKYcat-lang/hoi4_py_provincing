@@ -535,34 +535,48 @@ def validate_river_topology(rivers: np.ndarray, max_issues: int = 200) -> dict:
     height, width = rivers.shape
     issues: list[dict] = []
     river = rivers <= 11
-    visited = np.zeros_like(river, dtype=bool)
+    unvisited = bytearray(river.tobytes())
+    raw_rivers = rivers.tobytes()
+    river_flat_indices = np.flatnonzero(river).tolist()
+    total = height * width
+    w_minus_1 = width - 1
     component_count = 0
     source_count = 0
 
-    for start_y, start_x in zip(*np.where(river & ~visited)):
-        if visited[start_y, start_x]:
+    for start_idx in river_flat_indices:
+        if not unvisited[start_idx]:
             continue
         component_count += 1
-        queue = deque([(int(start_x), int(start_y))])
-        visited[start_y, start_x] = True
-        component: list[tuple[int, int]] = []
-        sources: list[tuple[int, int]] = []
-        while queue:
-            x, y = queue.popleft()
-            component.append((x, y))
-            if int(rivers[y, x]) == 0:
-                sources.append((x, y))
-            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
-                if 0 <= nx < width and 0 <= ny < height and river[ny, nx]:
-                    if not visited[ny, nx]:
-                        visited[ny, nx] = True
-                        queue.append((nx, ny))
-        source_count += len(sources)
-        if len(sources) != 1 and len(issues) < max_issues:
-            x, y = component[0]
+        unvisited[start_idx] = 0
+        stack = [start_idx]
+        pixels_cnt = 0
+        comp_sources = 0
+        while stack:
+            idx = stack.pop()
+            pixels_cnt += 1
+            if raw_rivers[idx] == 0:
+                comp_sources += 1
+            x = idx % width
+            if x > 0 and unvisited[idx - 1]:
+                unvisited[idx - 1] = 0
+                stack.append(idx - 1)
+            if x < w_minus_1 and unvisited[idx + 1]:
+                unvisited[idx + 1] = 0
+                stack.append(idx + 1)
+            up = idx - width
+            if up >= 0 and unvisited[up]:
+                unvisited[up] = 0
+                stack.append(up)
+            down = idx + width
+            if down < total and unvisited[down]:
+                unvisited[down] = 0
+                stack.append(down)
+        source_count += comp_sources
+        if comp_sources != 1 and len(issues) < max_issues:
+            sy, sx = divmod(start_idx, width)
             issues.append({
-                "kind": "source_count", "x": x, "y": y,
-                "count": len(sources), "pixels": len(component),
+                "kind": "source_count", "x": sx, "y": sy,
+                "count": comp_sources, "pixels": pixels_cnt,
             })
     if height > 1 and width > 1:
         blocks = (
