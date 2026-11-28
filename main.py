@@ -1926,11 +1926,11 @@ class Api(BuildingApi):
             arr, target, int(avg_pixels),
             min_pixels=min_pixels,
             noise_strength=ns,
+            return_full_labels=False,
         )
         if not result.get("ok"):
             return result
 
-        labels: np.ndarray = result["labels"]
         K = int(result["label_count"])
         if K <= 1:
             return {
@@ -1949,14 +1949,18 @@ class Api(BuildingApi):
             return {"ok": False, "error": "ColorPool 미초기화."}
 
         label_to_rgb: dict[int, tuple[int, int, int]] = {0: target}
+        palette = np.empty((K, 3), dtype=np.uint8)
+        palette[0] = target
         for L in range(1, K):
-            label_to_rgb[L] = self.color_pool.pick_new()
+            rgb_L = self.color_pool.pick_new()
+            label_to_rgb[L] = rgb_L
+            palette[L] = rgb_L
 
-        # 변경 픽셀 추출: 라벨 0이 아닌 픽셀들 (라벨 0은 원본 RGB라 변화 없음)
-        # NumPy로 빠르게: 마스크 = labels >= 1
-        change_mask = labels >= 1
-        ys, xs = np.where(change_mask)
-        if len(xs) == 0:
+        # 로컬 바운딩 박스 내에서 변경 픽셀(labels >= 1) 추출
+        sub_labels: np.ndarray = result["sub_labels"]
+        bx0, by0, _bx1, _by1 = result["bbox"]
+        sub_ys, sub_xs = np.where(sub_labels >= 1)
+        if len(sub_xs) == 0:
             return {
                 "ok": True,
                 "splitCount": K,
@@ -1966,49 +1970,31 @@ class Api(BuildingApi):
                 "message": "분할 결과가 모두 원본 라벨(0)에 합쳐졌습니다.",
             }
 
-        # 라벨별로 RGB 적용 + changes 리스트 작성
-        changes: list[list[int]] = []
-        new_rgb_t_set: set[tuple[int, int, int]] = set()
-        # 픽셀 단위 루프는 비싸지만 수만~수십만 정도라 OK.
-        # 더 빠르게 하려면 라벨별 슬라이스로 처리 가능.
-        labels_at = labels[ys, xs]
-        old_pixels = arr[ys, xs].copy()  # 모두 target과 같음
-        new_pixels = np.zeros((len(xs), 3), dtype=np.uint8)
-        for L in range(1, K):
-            mask_L = labels_at == L
-            if not mask_L.any():
-                continue
-            rgb_L = label_to_rgb[L]
-            new_pixels[mask_L] = rgb_L
-            new_rgb_t_set.add(rgb_L)
+        ys = sub_ys + by0
+        xs = sub_xs + bx0
+        labels_at = sub_labels[sub_ys, sub_xs]
+        old_pixels = arr[ys, xs].copy()
+        new_pixels = palette[labels_at]
 
         # 백엔드 ndarray 갱신
         arr[ys, xs] = new_pixels
 
         # 부모 추적: 모든 새 RGB는 target에서 갈라져 나옴.
-        # 라벨별 픽셀 수만큼 (target → new_rgb)로 잡아먹힌 것으로 카운트.
+        counts_by_label = np.bincount(labels_at, minlength=K)
         for L in range(1, K):
-            mask_L = labels_at == L
-            cnt = int(mask_L.sum())
+            cnt = int(counts_by_label[L])
             if cnt == 0:
                 continue
             rgb_L = label_to_rgb[L]
             bucket = self.parent_pixel_counts.setdefault(rgb_L, {})
             bucket[target] = bucket.get(target, 0) + cnt
 
-        # changes 리스트 작성 (Python 리스트 변환)
-        xs_list = xs.tolist()
-        ys_list = ys.tolist()
-        old_list = old_pixels.tolist()
-        new_list = new_pixels.tolist()
-        for i in range(len(xs_list)):
-            o = old_list[i]
-            n = new_list[i]
-            changes.append([
-                int(xs_list[i]), int(ys_list[i]),
-                int(o[0]), int(o[1]), int(o[2]),
-                int(n[0]), int(n[1]), int(n[2]),
-            ])
+        # changes 리스트 작성
+        tr, tg, tb = int(target[0]), int(target[1]), int(target[2])
+        changes = [
+            [int(x), int(y), int(o[0]), int(o[1]), int(o[2]), int(n[0]), int(n[1]), int(n[2])]
+            for x, y, o, n in zip(xs.tolist(), ys.tolist(), old_pixels.tolist(), new_pixels.tolist())
+        ]
 
         return {
             "ok": True,
