@@ -3,69 +3,232 @@
 // Worker-only map scans. Pan/zoom only reuse the resulting GPU buffer.
 function buildCountryOverlayData(mapState, { includeBorders = true, includeColors = true } = {}) {
   const { width, height, pixelBuf } = mapState;
-  const countryIds = includeBorders ? new Uint32Array(width * height) : null;
-  const fillPixels = includeColors ? new Uint8ClampedArray(width * height * 4) : null;
+  const total = width * height;
+  const fillPixels = includeColors ? new Uint8ClampedArray(total * 4) : null;
+
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const packRgba32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+
+  let tableSize = 65536;
+  const needed = Math.max(64, mapState.rgbToProvinceId.size * 2);
+  while (tableSize < needed) tableSize <<= 1;
+  const mask = tableSize - 1;
+  const shift = 32 - Math.round(Math.log2(tableSize));
+  const tableKeys = new Int32Array(tableSize).fill(-1);
+  const tableIds = new Uint32Array(tableSize);
+  const tableColor32 = includeColors ? new Uint32Array(tableSize) : null;
+  const tableMissingIdx = includeColors ? new Int32Array(tableSize).fill(-1) : null;
+
   const countryIdByTag = new Map();
-  const provinceLookup = new Map();
-  const missingColors = new Set();
+  const missingTagList = [];
+  const missingTagIdx = new Map();
+  let hasAnyCountry = false;
+
   for (const [rgbKey, provinceId] of mapState.rgbToProvinceId) {
-    const owner = mapState.stateById.get(mapState.assignments.get(provinceId))?.owner;
+    const stateId = mapState.assignments.get(provinceId);
+    if (stateId === undefined) continue;
+    const owner = mapState.stateById.get(stateId)?.owner;
     if (!owner || mapState.seaRgbSet.has(rgbKey) || mapState.lakeRgbSet.has(rgbKey)) continue;
-    const [red, green, blue] = rgbKey.split(',').map(Number);
-    const packedRgb = (red << 16) | (green << 8) | blue;
-    if (packedRgb === 0) continue;
-    if (!countryIdByTag.has(owner)) countryIdByTag.set(owner, countryIdByTag.size + 1);
-    provinceLookup.set(packedRgb, {
-      id: countryIdByTag.get(owner),
-      owner,
-      color: includeColors ? mapState.countryColors.get(owner) : null,
-    });
-  }
-  for (let pixel = 0; pixel < width * height; pixel++) {
-    const offset = pixel * 4;
-    const packedRgb = (pixelBuf[offset] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset + 2];
-    const country = provinceLookup.get(packedRgb);
-    if (!country) continue;
-    if (countryIds) countryIds[pixel] = country.id;
-    if (fillPixels) {
-      if (!country.color) {
-        missingColors.add(country.owner);
-        continue;
+    const c1 = rgbKey.indexOf(',');
+    const c2 = rgbKey.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const red = Number(rgbKey.slice(0, c1)) & 0xff;
+    const green = Number(rgbKey.slice(c1 + 1, c2)) & 0xff;
+    const blue = Number(rgbKey.slice(c2 + 1)) & 0xff;
+    if (red === 0 && green === 0 && blue === 0) continue;
+
+    let cid = countryIdByTag.get(owner);
+    if (cid === undefined) {
+      cid = countryIdByTag.size + 1;
+      countryIdByTag.set(owner, cid);
+    }
+    const key = isLE ? ((blue << 16) | (green << 8) | red) : ((red << 16) | (green << 8) | blue);
+    let slot = ((key * 2654435761) >>> shift) & mask;
+    while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+      slot = (slot + 1) & mask;
+    }
+    tableKeys[slot] = key;
+    tableIds[slot] = cid;
+    hasAnyCountry = true;
+
+    if (includeColors) {
+      const color = mapState.countryColors.get(owner);
+      if (color) {
+        tableColor32[slot] = packRgba32(color[0], color[1], color[2]);
+      } else {
+        let mIdx = missingTagIdx.get(owner);
+        if (mIdx === undefined) {
+          mIdx = missingTagList.length;
+          missingTagIdx.set(owner, mIdx);
+          missingTagList.push(owner);
+        }
+        tableMissingIdx[slot] = mIdx;
       }
-      fillPixels[offset] = country.color[0];
-      fillPixels[offset + 1] = country.color[1];
-      fillPixels[offset + 2] = country.color[2];
-      fillPixels[offset + 3] = 255;
     }
   }
+
+  const maxCid = countryIdByTag.size;
+  const countryIds = includeBorders
+    ? (maxCid <= 65535 ? new Uint16Array(total) : new Uint32Array(total))
+    : null;
+  const seenMissing = includeColors && missingTagList.length
+    ? new Uint8Array(missingTagList.length)
+    : null;
+
+  if (hasAnyCountry && total > 0) {
+    if (isLE && pixelBuf.byteOffset % 4 === 0 && (!fillPixels || fillPixels.byteOffset % 4 === 0)) {
+      const src32 = new Uint32Array(pixelBuf.buffer, pixelBuf.byteOffset, total);
+      const dst32 = fillPixels ? new Uint32Array(fillPixels.buffer, fillPixels.byteOffset, total) : null;
+      let lastKey = -1;
+      let lastId = 0;
+      let lastColor = 0;
+      let lastMiss = -1;
+
+      for (let pixel = 0; pixel < total; pixel++) {
+        const key = src32[pixel] & 0x00ffffff;
+        if (key === lastKey) {
+          if (lastId !== 0) {
+            if (countryIds) countryIds[pixel] = lastId;
+            if (dst32 && lastColor !== 0) dst32[pixel] = lastColor;
+          }
+          continue;
+        }
+        lastKey = key;
+        if (key === 0) {
+          lastId = 0;
+          lastColor = 0;
+          lastMiss = -1;
+          continue;
+        }
+        let slot = ((key * 2654435761) >>> shift) & mask;
+        let cid = 0;
+        let c32 = 0;
+        let mIdx = -1;
+        while (true) {
+          const tk = tableKeys[slot];
+          if (tk === key) {
+            cid = tableIds[slot];
+            if (tableColor32) {
+              c32 = tableColor32[slot];
+              mIdx = tableMissingIdx[slot];
+            }
+            break;
+          }
+          if (tk === -1) break;
+          slot = (slot + 1) & mask;
+        }
+        lastId = cid;
+        lastColor = c32;
+        lastMiss = mIdx;
+        if (cid !== 0) {
+          if (countryIds) countryIds[pixel] = cid;
+          if (dst32) {
+            if (c32 !== 0) dst32[pixel] = c32;
+            else if (seenMissing && lastMiss >= 0) seenMissing[lastMiss] = 1;
+          }
+        }
+      }
+    } else {
+      for (let pixel = 0; pixel < total; pixel++) {
+        const offset = pixel * 4;
+        const key = isLE
+          ? ((pixelBuf[offset + 2] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset])
+          : ((pixelBuf[offset] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset + 2]);
+        if (key === 0) continue;
+        let slot = ((key * 2654435761) >>> shift) & mask;
+        while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+          slot = (slot + 1) & mask;
+        }
+        if (tableKeys[slot] !== key) continue;
+        const cid = tableIds[slot];
+        if (countryIds) countryIds[pixel] = cid;
+        if (fillPixels) {
+          const mIdx = tableMissingIdx[slot];
+          if (mIdx >= 0) {
+            if (seenMissing) seenMissing[mIdx] = 1;
+            continue;
+          }
+          const c32 = tableColor32[slot];
+          fillPixels[offset] = isLE ? (c32 & 0xff) : ((c32 >>> 24) & 0xff);
+          fillPixels[offset + 1] = isLE ? ((c32 >>> 8) & 0xff) : ((c32 >>> 16) & 0xff);
+          fillPixels[offset + 2] = isLE ? ((c32 >>> 16) & 0xff) : ((c32 >>> 8) & 0xff);
+          fillPixels[offset + 3] = 255;
+        }
+      }
+    }
+  }
+
   let borderSegments = null;
   if (countryIds) {
-    const segments = [];
+    let segBuf = new Float32Array(16384);
+    let segLen = 0;
     const verticalStarts = new Int32Array(width + 1).fill(-1);
-    // Row-major access avoids the old strided column scan and per-pixel modulo.
+
     for (let y = 0; y <= height; y++) {
       let horizontalStart = -1;
       const row = y * width;
+      const hasAbove = y > 0;
+      const hasBelow = y < height;
       for (let x = 0; x <= width; x++) {
-        const above = y > 0 && x < width ? countryIds[row - width + x] : 0;
-        const below = y < height && x < width ? countryIds[row + x] : 0;
-        const horizontalEdge = x < width && above !== below;
+        const inX = x < width;
+        const above = hasAbove && inX ? countryIds[row - width + x] : 0;
+        const below = hasBelow && inX ? countryIds[row + x] : 0;
+        const horizontalEdge = inX && above !== below;
         if (horizontalEdge && horizontalStart < 0) horizontalStart = x;
         if (!horizontalEdge && horizontalStart >= 0) {
-          segments.push(horizontalStart, y, x, y);
+          if (segLen + 4 > segBuf.length) {
+            const grown = new Float32Array(segBuf.length * 2);
+            grown.set(segBuf);
+            segBuf = grown;
+          }
+          segBuf[segLen++] = horizontalStart;
+          segBuf[segLen++] = y;
+          segBuf[segLen++] = x;
+          segBuf[segLen++] = y;
           horizontalStart = -1;
         }
-        const left = y < height ? countryIds[row + (x === 0 ? width - 1 : x - 1)] : 0;
-        const right = y < height ? countryIds[row + (x === width ? 0 : x)] : 0;
-        const verticalEdge = y < height && left !== right;
-        if (verticalEdge && verticalStarts[x] < 0) verticalStarts[x] = y;
-        if (!verticalEdge && verticalStarts[x] >= 0) {
-          segments.push(x, verticalStarts[x], x, y);
+        if (hasBelow) {
+          const left = countryIds[row + (x === 0 ? width - 1 : x - 1)];
+          const right = countryIds[row + (x === width ? 0 : x)];
+          const verticalEdge = left !== right;
+          if (verticalEdge && verticalStarts[x] < 0) verticalStarts[x] = y;
+          if (!verticalEdge && verticalStarts[x] >= 0) {
+            if (segLen + 4 > segBuf.length) {
+              const grown = new Float32Array(segBuf.length * 2);
+              grown.set(segBuf);
+              segBuf = grown;
+            }
+            segBuf[segLen++] = x;
+            segBuf[segLen++] = verticalStarts[x];
+            segBuf[segLen++] = x;
+            segBuf[segLen++] = y;
+            verticalStarts[x] = -1;
+          }
+        } else if (verticalStarts[x] >= 0) {
+          if (segLen + 4 > segBuf.length) {
+            const grown = new Float32Array(segBuf.length * 2);
+            grown.set(segBuf);
+            segBuf = grown;
+          }
+          segBuf[segLen++] = x;
+          segBuf[segLen++] = verticalStarts[x];
+          segBuf[segLen++] = x;
+          segBuf[segLen++] = y;
           verticalStarts[x] = -1;
         }
       }
     }
-    borderSegments = new Float32Array(segments);
+    borderSegments = segBuf.slice(0, segLen);
   }
-  return { fillPixels, borderSegments, missingColors: [...missingColors].sort() };
+
+  const missingColors = [];
+  if (seenMissing) {
+    for (let i = 0; i < seenMissing.length; i++) {
+      if (seenMissing[i]) missingColors.push(missingTagList[i]);
+    }
+    missingColors.sort();
+  }
+  return { fillPixels, borderSegments, missingColors };
 }
