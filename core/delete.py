@@ -147,59 +147,65 @@ def compute_absorption_map(
 # ---------------------------------------------------------------------------
 
 
+def _find_rgb_flat_indices(arr: np.ndarray, tr: int, tg: int, tb: int) -> np.ndarray:
+    idx = np.flatnonzero(arr[..., 0] == tr)
+    if idx.size:
+        idx = idx[arr[..., 1].ravel()[idx] == tg]
+    if idx.size:
+        idx = idx[arr[..., 2].ravel()[idx] == tb]
+    return idx
+
+
 def find_best_absorber_rgb(
     arr: np.ndarray,
     target_rgb: RgbTuple,
     protected_rgbs: set[RgbTuple],
 ) -> Optional[RgbTuple]:
-    """target_rgb 영역의 4방향 인접 RGB 중 공유 경계가 가장 긴 비-보호 RGB.
-
-    호출자가 호수/바다 등 흡수자로 삼고 싶지 않은 RGB를 protected_rgbs로 넘긴다.
-    target_rgb 자신은 결과에서 자동 제외된다.
-    """
+    """target_rgb 영역의 4방향 인접 RGB 중 공유 경계가 가장 긴 비-보호 RGB."""
     if arr.ndim != 3 or arr.shape[2] != 3:
         return None
     h, w = arr.shape[:2]
-    tr, tg, tb = target_rgb
-    target_mask = (
-        (arr[..., 0] == tr) & (arr[..., 1] == tg) & (arr[..., 2] == tb)
-    )
-    if not target_mask.any():
+    tr, tg, tb = int(target_rgb[0]), int(target_rgb[1]), int(target_rgb[2])
+    flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
+    if flat_idx.size == 0:
         return None
 
-    packed = (
-        arr[..., 0].astype(np.int32) << 16
-        | arr[..., 1].astype(np.int32) << 8
-        | arr[..., 2].astype(np.int32)
-    )
+    ys, xs = np.divmod(flat_idx, w)
+    y0 = max(0, int(ys.min()) - 1)
+    y1 = min(h, int(ys.max()) + 2)
+    x0 = max(0, int(xs.min()) - 1)
+    x1 = min(w, int(xs.max()) + 2)
+
+    roi = arr[y0:y1, x0:x1]
+    packed = np.empty((y1 - y0, x1 - x0), dtype=np.int32)
+    packed[:] = roi[..., 0]
+    packed <<= 8
+    packed |= roi[..., 1]
+    packed <<= 8
+    packed |= roi[..., 2]
     target_packed = (tr << 16) | (tg << 8) | tb
 
-    # 4방향으로 target과 다른 RGB가 맞닿은 픽셀 → 그 RGB를 카운트
     counts: Counter[int] = Counter()
 
-    # 좌측 이웃
-    left = packed[:, :-1]
-    right = packed[:, 1:]
-    mask_lr = (left == target_packed) & (right != target_packed)
-    if mask_lr.any():
-        for v in right[mask_lr].tolist():
-            counts[int(v)] += 1
-    mask_rl = (right == target_packed) & (left != target_packed)
-    if mask_rl.any():
-        for v in left[mask_rl].tolist():
-            counts[int(v)] += 1
+    if packed.shape[1] > 1:
+        left = packed[:, :-1]
+        right = packed[:, 1:]
+        mask_lr = (left == target_packed) & (right != target_packed)
+        if mask_lr.any():
+            counts.update(right[mask_lr].tolist())
+        mask_rl = (right == target_packed) & (left != target_packed)
+        if mask_rl.any():
+            counts.update(left[mask_rl].tolist())
 
-    # 상하 이웃
-    top = packed[:-1, :]
-    bot = packed[1:, :]
-    mask_tb = (top == target_packed) & (bot != target_packed)
-    if mask_tb.any():
-        for v in bot[mask_tb].tolist():
-            counts[int(v)] += 1
-    mask_bt = (bot == target_packed) & (top != target_packed)
-    if mask_bt.any():
-        for v in top[mask_bt].tolist():
-            counts[int(v)] += 1
+    if packed.shape[0] > 1:
+        top = packed[:-1, :]
+        bot = packed[1:, :]
+        mask_tb = (top == target_packed) & (bot != target_packed)
+        if mask_tb.any():
+            counts.update(bot[mask_tb].tolist())
+        mask_bt = (bot == target_packed) & (top != target_packed)
+        if mask_bt.any():
+            counts.update(top[mask_bt].tolist())
 
     if not counts:
         return None
@@ -208,7 +214,6 @@ def find_best_absorber_rgb(
         (int(r) << 16) | (int(g) << 8) | int(b)
         for r, g, b in protected_rgbs
     }
-    # invalid slot (0,0,0) 자동 보호
     protected_packed.add(0)
 
     ranked = sorted(
@@ -227,31 +232,21 @@ def absorb_province(
     target_rgb: RgbTuple,
     absorber_rgb: RgbTuple,
 ) -> list[list[int]]:
-    """target_rgb 픽셀을 모두 absorber_rgb로 덮어쓴다.
-
-    반환: changed_pixels = [[x, y, oR, oG, oB, nR, nG, nB], ...]
-    프론트엔드 Undo/캔버스 갱신에 사용.
-    """
-    tr, tg, tb = target_rgb
-    ar, ag, ab = absorber_rgb
-    mask = (
-        (arr[..., 0] == tr) & (arr[..., 1] == tg) & (arr[..., 2] == tb)
-    )
-    if not mask.any():
+    """target_rgb 픽셀을 모두 absorber_rgb로 덮어쓴다."""
+    tr, tg, tb = int(target_rgb[0]), int(target_rgb[1]), int(target_rgb[2])
+    ar, ag, ab = int(absorber_rgb[0]), int(absorber_rgb[1]), int(absorber_rgb[2])
+    flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
+    if flat_idx.size == 0:
         return []
 
-    ys, xs = np.where(mask)
-    # 픽셀 갱신
-    arr[ys, xs, 0] = ar
-    arr[ys, xs, 1] = ag
-    arr[ys, xs, 2] = ab
+    w = arr.shape[1]
+    ys, xs = np.divmod(flat_idx, w)
+    flat_rgb = arr.reshape(-1, 3)
+    flat_rgb[flat_idx] = (ar, ag, ab)
 
     xs_list = xs.tolist()
     ys_list = ys.tolist()
-    n = len(xs_list)
-    out: list[list[int]] = []
-    for i in range(n):
-        out.append([int(xs_list[i]), int(ys_list[i]),
-                    int(tr), int(tg), int(tb),
-                    int(ar), int(ag), int(ab)])
-    return out
+    return [
+        [xs_list[i], ys_list[i], tr, tg, tb, ar, ag, ab]
+        for i in range(len(xs_list))
+    ]

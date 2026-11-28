@@ -46,22 +46,37 @@ def move_province_group(
         }
 
     rgb = provinces_arr[..., :3]
-    packed = (
-        rgb[..., 0].astype(np.int32) << 16
-        | rgb[..., 1].astype(np.int32) << 8
-        | rgb[..., 2].astype(np.int32)
-    )
-    selected_packed = np.fromiter(
-        ((r << 16) | (g << 8) | b for r, g, b in colors),
-        dtype=np.int32,
-        count=len(colors),
-    )
-    mask = np.isin(packed, selected_packed)
-    if not mask.any():
-        raise ValueError("선택한 프로빈스의 픽셀이 현재 맵에 없습니다.")
-
-    ys, xs = np.where(mask)
     height, width = rgb.shape[:2]
+    if len(colors) == 1:
+        r0, g0, b0 = next(iter(colors))
+        source_indices = np.flatnonzero(rgb[..., 0] == r0)
+        if source_indices.size:
+            source_indices = source_indices[rgb[..., 1].ravel()[source_indices] == g0]
+        if source_indices.size:
+            source_indices = source_indices[rgb[..., 2].ravel()[source_indices] == b0]
+        if source_indices.size == 0:
+            raise ValueError("선택한 프로빈스의 픽셀이 현재 맵에 없습니다.")
+        ys, xs = np.divmod(source_indices, width)
+    else:
+        lut = np.zeros(1 << 24, dtype=np.bool_)
+        selected_packed = np.fromiter(
+            ((r << 16) | (g << 8) | b for r, g, b in colors),
+            dtype=np.int32,
+            count=len(colors),
+        )
+        lut[selected_packed] = True
+        packed = np.empty((height, width), dtype=np.int32)
+        packed[:] = rgb[..., 0]
+        packed <<= 8
+        packed |= rgb[..., 1]
+        packed <<= 8
+        packed |= rgb[..., 2]
+        source_indices = np.flatnonzero(lut[packed])
+        del lut, packed
+        if source_indices.size == 0:
+            raise ValueError("선택한 프로빈스의 픽셀이 현재 맵에 없습니다.")
+        ys, xs = np.divmod(source_indices, width)
+
     dst_xs = xs + offset_x
     dst_ys = ys + offset_y
     if (

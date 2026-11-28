@@ -2615,38 +2615,60 @@ class Api(BuildingApi):
         if self.provinces_arr is None or self.paths is None:
             return {"ok": False, "error": "맵이 로드되지 않았습니다."}
         try:
+            from core.province_analyzer import rgb_to_int
+
             arr = self.provinces_arr
-            # RGB → 24bit packed
-            packed = (
-                arr[..., 0].astype(np.int64) << 16
-                | arr[..., 1].astype(np.int64) << 8
-                | arr[..., 2].astype(np.int64)
-            )
-            flat = packed.reshape(-1)
             h, w = arr.shape[:2]
-            ys, xs = np.divmod(np.arange(flat.size, dtype=np.int64), w)
+            if not self.provinces or h == 0 or w == 0:
+                return {"ok": True, "centroids": {}}
 
-            # 각 RGB(packed)별 픽셀 합과 카운트
-            unique_packed, inverse = np.unique(flat, return_inverse=True)
-            counts = np.bincount(inverse)
-            sum_x = np.bincount(inverse, weights=xs.astype(np.float64))
-            sum_y = np.bincount(inverse, weights=ys.astype(np.float64))
-            cx = sum_x / counts
-            cy = sum_y / counts
+            valid_provs = [p for p in self.provinces if p.id > 0 and p.rgb != (0, 0, 0)]
+            if not valid_provs:
+                return {"ok": True, "centroids": {}}
 
-            # packed RGB → 프로빈스 ID
-            rgb_to_id: dict[tuple[int, int, int], int] = {
-                p.rgb: p.id for p in self.provinces
+            max_id = max(p.id for p in valid_provs)
+            lut = np.zeros(1 << 24, dtype=np.int32)
+            p_colors = np.fromiter(
+                ((p.r << 16) | (p.g << 8) | p.b for p in valid_provs),
+                dtype=np.int32,
+                count=len(valid_provs),
+            )
+            p_ids = np.fromiter((p.id for p in valid_provs), dtype=np.int32, count=len(valid_provs))
+            lut[p_colors] = p_ids
+            lut[0] = 0
+
+            packed = rgb_to_int(arr)
+            starts = np.ones((h, w), dtype=bool)
+            if w > 1:
+                starts[:, 1:] = packed[:, 1:] != packed[:, :-1]
+            offsets = np.flatnonzero(starts)
+            lengths = np.diff(np.append(offsets, h * w))
+            rows, cols = np.divmod(offsets, w)
+            run_pids = lut[packed.ravel()[offsets]]
+            del lut, packed, starts
+
+            keep = run_pids > 0
+            if not np.any(keep):
+                return {"ok": True, "centroids": {}}
+
+            vpids = run_pids[keep]
+            vl = lengths[keep].astype(np.float64)
+            vr = rows[keep].astype(np.float64)
+            vc = cols[keep].astype(np.float64)
+
+            counts = np.bincount(vpids, weights=vl, minlength=max_id + 1)
+            sum_x = np.bincount(
+                vpids, weights=vl * vc + vl * (vl - 1.0) * 0.5, minlength=max_id + 1
+            )
+            sum_y = np.bincount(vpids, weights=vl * vr, minlength=max_id + 1)
+
+            present_ids = np.flatnonzero(counts > 0)
+            cx = np.rint(sum_x[present_ids] / counts[present_ids]).astype(np.int64).tolist()
+            cy = np.rint(sum_y[present_ids] / counts[present_ids]).astype(np.int64).tolist()
+            out = {
+                int(pid): [cx[idx], cy[idx]]
+                for idx, pid in enumerate(present_ids.tolist())
             }
-            out: dict[int, list[int]] = {}
-            for i, pk in enumerate(unique_packed.tolist()):
-                r = (pk >> 16) & 0xFF
-                g = (pk >> 8) & 0xFF
-                b = pk & 0xFF
-                pid = rgb_to_id.get((r, g, b))
-                if pid is None:
-                    continue
-                out[pid] = [int(round(cx[i])), int(round(cy[i]))]
             return {"ok": True, "centroids": out}
         except Exception as exc:
             traceback.print_exc()
