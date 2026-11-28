@@ -21,6 +21,9 @@ const state = {
   height: 0,
   imageData: null,         // 프로빈스 편집용 ImageData (편집 대상)
   pixelBuf: null,          // imageData.data (Uint8ClampedArray)
+  pixelProvinceIds: null,  // Uint16Array | Uint32Array 캐시 (픽셀 인덱스 -> province_id)
+  pixelProvinceIdsDirty: true,
+  maxProvinceId: 0,
   stateImageData: null,    // 스테이트 맵용 ImageData (캐시, 매핑 변경 시 갱신)
   stateImageDirty: true,   // 다음 탭 진입 시 재구성해야 하는가
   stateBorderImageData: null,
@@ -1305,12 +1308,24 @@ function getPixel(x, y) {
 }
 
 function setPixelRaw(x, y, r, g, b) {
-  const i = (y * state.width + x) * 4;
+  const pixelIndex = y * state.width + x;
+  const i = pixelIndex * 4;
   const buf = state.pixelBuf;
   buf[i] = r;
   buf[i + 1] = g;
   buf[i + 2] = b;
   buf[i + 3] = 255;
+  if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
+    const pid = (r === 0 && g === 0 && b === 0)
+      ? 0
+      : (state.rgbToProvinceId.get(`${r},${g},${b}`) || 0);
+    if (pid <= 65535 || state.pixelProvinceIds instanceof Uint32Array) {
+      state.pixelProvinceIds[pixelIndex] = pid;
+      if (pid > state.maxProvinceId) state.maxProvinceId = pid;
+    } else {
+      invalidatePixelProvinceIdBuffer();
+    }
+  }
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.stateBordersDirty = true;
@@ -3582,7 +3597,8 @@ function refreshProtectOverlay() {
   if (!state.loaded) return;
   if (!state.protectLakes && !state.protectSea) return;
 
-  // 24비트 RGB 비트셋 (2MB) — 문자열 키 생성·해시 없이 O(1) 조회
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  // 24비트 RGB 비트셋 (2MB) — 엔디언 정렬 키로 픽셀당 비트시프트 0회
   const bits = new Uint8Array(1 << 21);
   let hasProtected = false;
   function addKeySet(keySet) {
@@ -3593,8 +3609,8 @@ function refreshProtectOverlay() {
       const r = Number(k.slice(0, c1)) & 0xff;
       const g = Number(k.slice(c1 + 1, c2)) & 0xff;
       const b = Number(k.slice(c2 + 1)) & 0xff;
-      const packed = (r << 16) | (g << 8) | b;
-      bits[packed >> 3] |= 1 << (packed & 7);
+      const packed = isLE ? ((b << 16) | (g << 8) | r) : ((r << 16) | (g << 8) | b);
+      bits[packed >>> 3] |= 1 << (packed & 7);
       hasProtected = true;
     }
   }
@@ -3603,14 +3619,34 @@ function refreshProtectOverlay() {
   if (!hasProtected) return;
 
   const w = state.width, h = state.height;
+  const total = w * h;
   const out = protectCtx.createImageData(w, h);
   const dst = out.data;
   const src = state.pixelBuf;
-  const byteLen = w * h * 4;
-  for (let si = 0; si < byteLen; si += 4) {
-    const packed = (src[si] << 16) | (src[si + 1] << 8) | src[si + 2];
-    if (bits[packed >> 3] & (1 << (packed & 7))) {
-      dst[si + 3] = 255; // createImageData는 이미 R=G=B=0 초기화 상태
+  if (isLE && src.byteOffset % 4 === 0 && dst.byteOffset % 4 === 0) {
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, total);
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    let lastKey = -1;
+    let lastProt = false;
+    for (let i = 0; i < total; i++) {
+      const key = src32[i] & 0x00ffffff;
+      if (key === lastKey) {
+        if (lastProt) dst32[i] = 0xff000000;
+        continue;
+      }
+      lastKey = key;
+      lastProt = (bits[key >>> 3] & (1 << (key & 7))) !== 0;
+      if (lastProt) dst32[i] = 0xff000000;
+    }
+  } else {
+    const byteLen = total * 4;
+    for (let si = 0; si < byteLen; si += 4) {
+      const packed = isLE
+        ? ((src[si + 2] << 16) | (src[si + 1] << 8) | src[si])
+        : ((src[si] << 16) | (src[si + 1] << 8) | src[si + 2]);
+      if (bits[packed >>> 3] & (1 << (packed & 7))) {
+        dst[si + 3] = 255;
+      }
     }
   }
   protectCtx.putImageData(out, 0, 0);
@@ -3852,70 +3888,174 @@ async function scanXcrossingsNear(pixels) {
 }
 
 // ---------- 스테이트/전략구역 맵 렌더링 ----------
-function buildAreaImageData(assignments, areaById, selectedAreaId) {
-  const w = state.width, h = state.height;
-  const out = ctx.createImageData(w, h);
-  const dst = out.data;
-  const src = state.pixelBuf;
+function invalidatePixelProvinceIdBuffer() {
+  state.pixelProvinceIds = null;
+  state.pixelProvinceIdsDirty = true;
+}
 
-  // 현재까지 본 RGB의 매핑을 캐시 (각 픽셀마다 Map 조회를 피하려고)
-  const cache = new Map(); // packed RGB -> [r,g,b]
-  const rgbToPid = state.rgbToProvinceId;
-
-  // 비선택 영역의 어둡기(반투명 검정 오버레이 alpha와 동일 효과)
-  // 0.0 = 그대로, 1.0 = 완전 검정. 0.65 정도면 "도드라짐"이 느껴지지만 본래 색은 알아볼 수 있음.
-  const DIM_ALPHA = 0.65;
-
-  // 색상 결정 함수 (캐시 키는 packed int)
-  function colorFor(r, g, b) {
-    const key = (r << 16) | (g << 8) | b;
-    let cached = cache.get(key);
-    if (cached) return cached;
-    let res;
-    if (r === 0 && g === 0 && b === 0) {
-      // (0,0,0) = invalid 슬롯, 검정 그대로
-      res = [0, 0, 0];
-    } else {
-      const pidKey = `${r},${g},${b}`;
-      const pid = rgbToPid.get(pidKey);
-      if (pid === undefined) {
-        res = [0, 0, 0]; // 등록되지 않은 색 (새 프로빈스 = 미할당)
-      } else {
-        const areaId = assignments.get(pid);
-        if (areaId === undefined) {
-          res = [0, 0, 0]; // 미할당
-        } else {
-          const area = areaById.get(areaId);
-          const base = area ? area.color : [128, 128, 128];
-          if (selectedAreaId !== null && areaId !== selectedAreaId) {
-            // 비선택 영역: 본래 색 위에 반투명 검정 오버레이
-            // alpha-over: out = base * (1 - a) + 0 * a = base * (1 - a)
-            const k = 1 - DIM_ALPHA;
-            res = [
-              Math.round(base[0] * k),
-              Math.round(base[1] * k),
-              Math.round(base[2] * k),
-            ];
-          } else {
-            // 선택됐거나 선택 없음 → 본래 색 그대로
-            res = base;
-          }
-        }
-      }
-    }
-    cache.set(key, res);
-    return res;
+function ensurePixelProvinceIdBuffer() {
+  const total = state.width * state.height;
+  if (!state.pixelProvinceIdsDirty && state.pixelProvinceIds &&
+      state.pixelProvinceIds.length === total) {
+    return { pids: state.pixelProvinceIds, maxPid: state.maxProvinceId || 0 };
   }
 
-  // 픽셀 루프
+  const rgbToPid = state.rgbToProvinceId;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  let tableSize = 65536;
+  const needed = Math.max(64, rgbToPid.size * 2);
+  while (tableSize < needed) tableSize <<= 1;
+  const mask = tableSize - 1;
+  const shift = 32 - Math.round(Math.log2(tableSize));
+  const tableKeys = new Int32Array(tableSize).fill(-1);
+  const tableVals = new Uint32Array(tableSize);
+
+  let maxPid = 0;
+  for (const [rgbStr, pid] of rgbToPid) {
+    if (pid <= 0) continue;
+    const c1 = rgbStr.indexOf(',');
+    const c2 = rgbStr.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const r = Number(rgbStr.slice(0, c1)) & 0xff;
+    const g = Number(rgbStr.slice(c1 + 1, c2)) & 0xff;
+    const b = Number(rgbStr.slice(c2 + 1)) & 0xff;
+    if (r === 0 && g === 0 && b === 0) continue;
+    const key = isLE ? ((b << 16) | (g << 8) | r) : ((r << 16) | (g << 8) | b);
+    let slot = ((key * 2654435761) >>> shift) & mask;
+    while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+      slot = (slot + 1) & mask;
+    }
+    tableKeys[slot] = key;
+    tableVals[slot] = pid;
+    if (pid > maxPid) maxPid = pid;
+  }
+
+  const pids = maxPid <= 65535 ? new Uint16Array(total) : new Uint32Array(total);
+  const src = state.pixelBuf;
+  if (isLE && src.byteOffset % 4 === 0) {
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, total);
+    let lastKey = -1;
+    let lastPid = 0;
+    for (let i = 0; i < total; i++) {
+      const key = src32[i] & 0x00ffffff;
+      if (key === lastKey) {
+        pids[i] = lastPid;
+        continue;
+      }
+      lastKey = key;
+      if (key === 0) {
+        lastPid = 0;
+        continue;
+      }
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      let found = 0;
+      while (true) {
+        const tk = tableKeys[slot];
+        if (tk === key) {
+          found = tableVals[slot];
+          break;
+        }
+        if (tk === -1) break;
+        slot = (slot + 1) & mask;
+      }
+      lastPid = found;
+      pids[i] = found;
+    }
+  } else {
+    let lastKey = -1;
+    let lastPid = 0;
+    for (let i = 0; i < total; i++) {
+      const si = i * 4;
+      const key = isLE
+        ? ((src[si + 2] << 16) | (src[si + 1] << 8) | src[si])
+        : ((src[si] << 16) | (src[si + 1] << 8) | src[si + 2]);
+      if (key === lastKey) {
+        pids[i] = lastPid;
+        continue;
+      }
+      lastKey = key;
+      if (key === 0) {
+        lastPid = 0;
+        continue;
+      }
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      let found = 0;
+      while (true) {
+        const tk = tableKeys[slot];
+        if (tk === key) {
+          found = tableVals[slot];
+          break;
+        }
+        if (tk === -1) break;
+        slot = (slot + 1) & mask;
+      }
+      lastPid = found;
+      pids[i] = found;
+    }
+  }
+
+  state.pixelProvinceIds = pids;
+  state.pixelProvinceIdsDirty = false;
+  state.maxProvinceId = maxPid;
+  return { pids, maxPid };
+}
+
+function buildAreaImageData(assignments, areaById, selectedAreaId, reuseImageData = null) {
+  const w = state.width, h = state.height;
   const total = w * h;
-  for (let i = 0; i < total; i++) {
-    const si = i * 4;
-    const c = colorFor(src[si], src[si + 1], src[si + 2]);
-    dst[si] = c[0];
-    dst[si + 1] = c[1];
-    dst[si + 2] = c[2];
-    dst[si + 3] = 255;
+  const out = (reuseImageData && reuseImageData.width === w && reuseImageData.height === h)
+    ? reuseImageData
+    : ctx.createImageData(w, h);
+  const dst = out.data;
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+
+  const DIM_ALPHA = 0.65;
+  const dimFactor = 1 - DIM_ALPHA;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+
+  const black32 = pack32(0, 0, 0);
+  const color32ByPid = new Uint32Array(maxPid + 1);
+  color32ByPid.fill(black32);
+
+  for (const [pid, areaId] of assignments) {
+    if (pid <= 0 || pid > maxPid || areaId === undefined || areaId === null) continue;
+    const area = areaById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    if (selectedAreaId !== null && areaId !== selectedAreaId) {
+      color32ByPid[pid] = pack32(
+        Math.round(base[0] * dimFactor),
+        Math.round(base[1] * dimFactor),
+        Math.round(base[2] * dimFactor),
+      );
+    } else {
+      color32ByPid[pid] = pack32(base[0], base[1], base[2]);
+    }
+  }
+
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let i = 0; i < total; i++) {
+      dst32[i] = color32ByPid[pids[i]];
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      const c32 = color32ByPid[pids[i]];
+      const si = i * 4;
+      if (isLE) {
+        dst[si] = c32 & 0xff;
+        dst[si + 1] = (c32 >>> 8) & 0xff;
+        dst[si + 2] = (c32 >>> 16) & 0xff;
+        dst[si + 3] = 255;
+      } else {
+        dst[si] = (c32 >>> 24) & 0xff;
+        dst[si + 1] = (c32 >>> 16) & 0xff;
+        dst[si + 2] = (c32 >>> 8) & 0xff;
+        dst[si + 3] = 255;
+      }
+    }
   }
   return out;
 }
@@ -6093,6 +6233,7 @@ async function applyLoadedMap(result) {
   }
   state.imageData = ctx.getImageData(0, 0, state.width, state.height);
   state.pixelBuf = state.imageData.data;
+  invalidatePixelProvinceIdBuffer();
   renderSupplyOverlay();
 
   // 초기 줌: 캔버스 영역에 맞게 fit
@@ -6471,6 +6612,7 @@ async function onSaveConfirm() {
       state.regionAssignments = new Map(r.regionAssignments);
     }
     if (state.mode === 'buildings') await buildingEditor.setActive(true);
+    invalidatePixelProvinceIdBuffer();
     provinceIdOverlay.invalidate();
     provinceIdOverlay.schedule();
     // 할당 맵 캐시 무효화 (탭 다시 들어가면 재구성)
