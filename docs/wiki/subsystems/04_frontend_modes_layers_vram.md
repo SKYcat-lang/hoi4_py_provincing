@@ -3,15 +3,17 @@
 [← INDEX로 돌아가기](../INDEX.md)
 
 ## 범위
-* `web/app.js` — 탭/모드 전환(`setMode`), 스테이트/전략구역 렌더링(`buildAreaImageData`), 비활성 캔버스/버퍼 VRAM·RAM 관리
-* `web/country-overlay-data.js`, `web/impassable-overlay.js`, `web/province-id-colors.js` — 백그라운드 워커 픽셀 루프 가속 및 레이어 해제 시 캔버스 백킹 스토어 반환
+* [web/app.js](../../web/app.js) — 탭/모드 전환(`setMode`), 스테이트/전략구역 렌더링(`buildAreaImageData`), 온디맨드 캔버스·버퍼 수명주기
+* [web/country-overlay-data.js](../../web/country-overlay-data.js), [web/impassable-overlay.js](../../web/impassable-overlay.js), [web/province-id-colors.js](../../web/province-id-colors.js) — 워커 오버레이 엔진
 
-## 주요 실험 후보
-1. **E13 (`buildAreaImageData` & `pixelProvinceIds` 캐시)**:
-   * `pixelBuf`에서 각 픽셀의 프로빈스 ID를 담는 `Uint16Array`/`Uint32Array` 캐시(`pixelProvinceIds`)를 유지하고 편집 픽셀만 증분 갱신하여, `state`/`region` 탭 전환 및 스테이트 클릭 리컬러를 ~200ms → ~10ms 미만으로 단축.
-2. **E14 (워커 오버레이 3종 가속)**:
-   * `impassable-overlay.js`: `Set` 대신 24비트 비트셋(`Uint8Array(1 << 21)`) + `Uint32Array` 쓰기.
-   * `province-id-colors.js` & `country-overlay-data.js`: JS `Map.get` 천만 회 호출을 고정 크기 TypedArray 해시/룩업 테이블 + `Uint32Array` 쓰기로 교체.
-3. **E15 (유휴 VRAM·RAM 대폭 절감)**:
-   * 비활성 편집 모드 전용 캔버스(`#supply-selection-canvas`, `#province-move-hole-canvas`, `#province-move-canvas`, `#support-lasso-canvas`, `#heightmap-layer-canvas` 비활성 시, 토글 OFF 상태의 `#impassable-overlay-canvas`·`#province-id-colors-canvas`·`#protect-canvas` 등)를 평소 `1×1`로 유지하고 활성화 시점에만 `width × height`로 확장하여 수백 MB의 유휴 VRAM 절감.
-   * `riversFullImageData`(`44 MiB`), `heightmapImageData`(`44 MiB`), `supplySelectionImageData`(`44 MiB`), `stateBorderImageData`(`44 MiB` 누수) 지연 생성 및 즉시 해제로 유휴 JS RAM 절감.
+## 적용 완료된 최적화 (`E14`, `E15`, `E16`, `E17`)
+1. **픽셀-프로빈스 캐시 및 32비트 리컬러 (`E14` — `6e1374a`)**
+   * `ensurePixelProvinceIdBuffer`가 평탄 오픈 어드레싱 `TypedArray` 해시 테이블과 수평 런 1레지스터 캐시로 `Uint16Array` 픽셀-프로빈스 버퍼를 생성하고, `setPixelRaw` 시 변경 픽셀만 $O(1)$ 증분 갱신.
+   * `buildAreaImageData`가 `color32ByPid` + `Uint32Array` 단일 워드 쓰기 및 기존 `ImageData` 버퍼 재사용으로 렌더링.
+   * 스테이트 선택 리컬러 `198.80 ms → 23.99 ms` (**`8.29배`**), 스테이트 모드 콜드 진입 `199.24 ms → 75.72 ms` (**`2.63배`**), 보호 오버레이 `42.35 ms → 32.34 ms`.
+2. **레이어 워커 3종 고속화 및 경계 추출 루프 필링 (`E15` — `dfa3ef3`, `E17` — `b379cb1`)**
+   * JS `Map`/`Set` 조회 천만 회를 평탄 `TypedArray` 해시 테이블과 `2 MiB` 비트셋, 수평 런 레지스터 캐시, `Uint32Array` 쓰기로 교체하고 국가 경계 추출 시 상하좌우 경계를 루프 밖으로 분리(`prevBelow` 재사용).
+   * `province_id_overlay` `211.43 ms → 54.01 ms` (**`3.91배`**), `country_overlay_borders` `229.81 ms → 84.16 ms` (**`2.73배`**), `impassable_overlay` `65.75 ms → 31.30 ms` (**`2.10배`**), `country_overlay_both` `305.02 ms → 154.11 ms` (**`1.98배`**).
+3. **유휴 VRAM·RAM 대폭 절감 (`E16` — `702c292`)**
+   * 비활성/체크 해제 상태의 보조 2D 캔버스 9장을 `1×1`로 유지하고 활성화 시점에만 확장하여 초기 2D 캔버스 VRAM을 **`440.0 MB → 44.0 MB` (`-90.0%`, 보호 활성 시 `88.0 MB`로 `-80.0%`)** 절감, WebGL 스테이트 경계 텍스처 지연 생성으로 추가 **`-59 MB` GPU VRAM** 절감.
+   * `heightmapImageData`, `riversFullImageData`, `supplySelectionImageData` 지연 생성·이탈 시 즉시 해제 및 `stateBorderImageData` 누수 수정으로 초기 JS RGBA RAM을 **`264.0 MB → 132.0 MB` (`-50.0%`)** 절감.
