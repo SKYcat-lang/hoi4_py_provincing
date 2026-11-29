@@ -35,6 +35,7 @@ from core.map_loader import (
     find_map_paths,
     load_continent_txt,
     load_definition_csv,
+    load_effective_terrain_definitions,
     load_heightmap_bmp,
     load_graphical_terrain_index_names,
     load_provinces_bmp,
@@ -340,9 +341,15 @@ class Api(BuildingApi):
                     railways = load_railways(paths.railways_txt)
                     provinces = load_definition_csv(paths.definition_csv)
                     continents = load_continent_txt(paths.continent_txt)
-                    terrain_cats = load_terrain_categories(paths.common_terrain_dir)
-                    terrain_idx_names = load_graphical_terrain_index_names(
-                        paths.common_terrain_dir
+                    base_game_root = (
+                        self._victory_point_game_root
+                        or self._building_game_root
+                        or discover_game_root()
+                    )
+                    terrain_cats, terrain_idx_names = load_effective_terrain_definitions(
+                        paths.common_terrain_dir,
+                        mod_root=paths.mod_root,
+                        fallback_game_root=base_game_root,
                     )
                     c_colors = load_country_colors(
                         os.path.join(paths.mod_root, "common", "countries", "colors.txt")
@@ -515,7 +522,11 @@ class Api(BuildingApi):
                     "continents": self.continents,
                     "stateCategoryNames": self.state_category_names,
                     "resourceNames": self.resource_names,
-                    "terrainCategoryNames": [c.name for c in self.terrain_categories if not c.is_water],
+                    "terrainCategoryNames": [
+                        c.name
+                        for c in self.terrain_categories
+                        if not c.is_water and not c.naval_terrain and c.name != "unknown"
+                    ],
                 }
             except Exception as exc:
                 traceback.print_exc()
@@ -2030,6 +2041,7 @@ class Api(BuildingApi):
             self.provinces, self.terrain_categories,
             parent_rgb_resolver=_resolver_preview,
             packed=packed,
+            terrain_index_names=self.terrain_index_names,
         )
         del packed
         return {
@@ -2105,6 +2117,7 @@ class Api(BuildingApi):
                 parent_rgb_resolver=_resolver_for_build,
                 packed=packed,
                 return_adjacency=True,
+                terrain_index_names=self.terrain_index_names,
             )
             del packed
 

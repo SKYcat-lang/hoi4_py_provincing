@@ -380,56 +380,30 @@ def load_continent_txt(path: str) -> list[str]:
     return [w for w in re.split(r"\s+", body.strip()) if w]
 
 
-def load_terrain_categories(common_terrain_dir: str) -> list[TerrainCategory]:
-    """common/terrain/*.txt에서 지형 카테고리 정의를 읽는다.
-
-    완전한 PDX script 파서는 아니고, 우리에게 필요한 (name, color, is_water)만 뽑는다.
-    """
-    if not os.path.isdir(common_terrain_dir):
-        return []
-
-    categories: list[TerrainCategory] = []
-    seen: set[str] = set()
-
-    for fname in sorted(os.listdir(common_terrain_dir)):
-        if not fname.endswith(".txt"):
-            continue
-        text = _read_text(os.path.join(common_terrain_dir, fname))
-        # 주석 제거
-        text = re.sub(r"#.*", "", text)
-        # 'categories = { ... }' 블록 내부만 본다
-        cat_match = re.search(r"categories\s*=\s*\{(.*)\}\s*$", text, re.DOTALL)
-        if not cat_match:
-            continue
-        body = cat_match.group(1)
-
-        # 각 카테고리 = "name = { ... }"
-        # 중첩 블록을 다루려면 한 줄씩 스캔해야 한다.
-        for cat_name, cat_body in _iter_top_level_blocks(body):
-            if cat_name in seen:
+def _parse_terrain_categories_from_files(file_paths: list[str]) -> list[TerrainCategory]:
+    categories_by_name: dict[str, TerrainCategory] = {}
+    order: list[str] = []
+    for fpath in file_paths:
+        text = re.sub(r"#.*", "", _read_text(fpath))
+        for top_name, top_body in _iter_top_level_blocks(text):
+            if top_name != "categories":
                 continue
-            seen.add(cat_name)
-            color = _extract_color(cat_body)
-            is_water = bool(re.search(r"is_water\s*=\s*yes", cat_body))
-            naval = bool(re.search(r"naval_terrain\s*=\s*yes", cat_body))
-            categories.append(TerrainCategory(
-                name=cat_name, color=color, is_water=is_water, naval_terrain=naval
-            ))
+            for cat_name, cat_body in _iter_top_level_blocks(top_body):
+                color = _extract_color(cat_body)
+                is_water = bool(re.search(r"is_water\s*=\s*yes", cat_body))
+                naval = bool(re.search(r"naval_terrain\s*=\s*yes", cat_body))
+                if cat_name not in categories_by_name:
+                    order.append(cat_name)
+                categories_by_name[cat_name] = TerrainCategory(
+                    name=cat_name, color=color, is_water=is_water, naval_terrain=naval
+                )
+    return [categories_by_name[name] for name in order]
 
-    return categories
 
-
-def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str]:
-    """Map terrain.bmp palette indices to graphical terrain ``type`` names."""
-    if not os.path.isdir(common_terrain_dir):
-        return {}
+def _parse_graphical_terrain_index_names_from_files(file_paths: list[str]) -> dict[int, str]:
     names_by_index: dict[int, list[str]] = {}
-    for filename in sorted(os.listdir(common_terrain_dir)):
-        if not filename.endswith(".txt"):
-            continue
-        text = re.sub(
-            r"#.*", "", _read_text(os.path.join(common_terrain_dir, filename))
-        )
+    for fpath in file_paths:
+        text = re.sub(r"#.*", "", _read_text(fpath))
         for top_name, top_body in _iter_top_level_blocks(text):
             if top_name != "terrain":
                 continue
@@ -454,6 +428,76 @@ def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str
         index: " / ".join(names)
         for index, names in names_by_index.items()
     }
+
+
+def load_terrain_categories(common_terrain_dir: str) -> list[TerrainCategory]:
+    """common/terrain/*.txt에서 지형 카테고리 정의를 읽는다."""
+    if not os.path.isdir(common_terrain_dir):
+        return []
+    files = [
+        os.path.join(common_terrain_dir, fname)
+        for fname in sorted(os.listdir(common_terrain_dir))
+        if fname.endswith(".txt")
+    ]
+    return _parse_terrain_categories_from_files(files)
+
+
+def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str]:
+    """Map terrain.bmp palette indices to graphical terrain ``type`` names."""
+    if not os.path.isdir(common_terrain_dir):
+        return {}
+    files = [
+        os.path.join(common_terrain_dir, fname)
+        for fname in sorted(os.listdir(common_terrain_dir))
+        if fname.endswith(".txt")
+    ]
+    return _parse_graphical_terrain_index_names_from_files(files)
+
+
+def _mod_replaces_common_terrain(mod_root: str) -> bool:
+    if not mod_root:
+        return False
+    candidates = [os.path.join(mod_root, "descriptor.mod")]
+    norm_root = os.path.normpath(mod_root)
+    parent = os.path.dirname(norm_root)
+    base = os.path.basename(norm_root)
+    if parent and base:
+        candidates.append(os.path.join(parent, f"{base}.mod"))
+    for desc_path in candidates:
+        if not os.path.isfile(desc_path):
+            continue
+        text = re.sub(r"#.*", "", _read_text(desc_path))
+        for raw_path in re.findall(r'replace_path\s*=\s*"([^"]+)"', text):
+            cleaned = raw_path.replace("\\", "/").strip("/").lower()
+            if cleaned in ("common", "common/terrain"):
+                return True
+    return False
+
+
+def load_effective_terrain_definitions(
+    common_terrain_dir: str,
+    mod_root: str = "",
+    fallback_game_root: str = "",
+) -> tuple[list[TerrainCategory], dict[int, str]]:
+    """모드 common/terrain과 바닐라 폴백을 결합해 카테고리 목록과 팔레트 인덱스 매핑을 반환."""
+    effective_by_filename: dict[str, str] = {}
+    if fallback_game_root and not _mod_replaces_common_terrain(mod_root):
+        vanilla_dir = os.path.join(fallback_game_root, "common", "terrain")
+        if os.path.isdir(vanilla_dir):
+            for fname in sorted(os.listdir(vanilla_dir)):
+                if fname.endswith(".txt"):
+                    effective_by_filename[fname.lower()] = os.path.join(vanilla_dir, fname)
+    if os.path.isdir(common_terrain_dir):
+        for fname in sorted(os.listdir(common_terrain_dir)):
+            if fname.endswith(".txt"):
+                effective_by_filename[fname.lower()] = os.path.join(common_terrain_dir, fname)
+    ordered_files = [effective_by_filename[k] for k in sorted(effective_by_filename.keys())]
+    if not ordered_files:
+        return [], {}
+    return (
+        _parse_terrain_categories_from_files(ordered_files),
+        _parse_graphical_terrain_index_names_from_files(ordered_files),
+    )
 
 
 _STATE_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|#[^\r\n]*|[{}=]|[^\s{}=#"]+')

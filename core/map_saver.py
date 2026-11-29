@@ -46,8 +46,8 @@ analyze_for_save = analyze_for_save_v2
 
 def build_new_provinces(provinces_arr, terrain_arr, new_rgbs, existing_provinces,
                        terrain_categories, province_type_overrides=None,
-                       parent_rgb_resolver=None, *, packed=None,
-                       return_adjacency: bool = False):
+                       parent_rgb_resolver=None, *, terrain_index_names=None,
+                       packed=None, return_adjacency: bool = False):
     """새 RGB들에 대한 Province 객체 리스트 생성.
 
     parent_rgb_resolver: 선택. callable(new_rgb_tuple) -> Province | None
@@ -65,7 +65,12 @@ def build_new_provinces(provinces_arr, terrain_arr, new_rgbs, existing_provinces
     land_rgbs = [rgb for rgb in new_rgbs if overrides.get(rgb, "land") not in ("sea", "lake")]
     terrains_by_rgb = (
         find_dominant_terrains_batch(
-            provinces_arr, terrain_arr, land_rgbs, terrain_categories, packed=packed
+            provinces_arr,
+            terrain_arr,
+            land_rgbs,
+            terrain_categories,
+            terrain_index_names=terrain_index_names,
+            packed=packed,
         )
         if land_rgbs
         else {}

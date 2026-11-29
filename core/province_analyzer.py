@@ -140,27 +140,95 @@ def find_adjacent_colors(
     }
 
 
+_DEFAULT_WATER_TERRAINS = frozenset({
+    "ocean",
+    "lakes",
+    "water_fjords",
+    "water_shallow_sea",
+    "water_deep_ocean",
+})
+
+
+def _build_palette_to_land_terrain_lut(
+    terrain_categories: list[TerrainCategory],
+    terrain_index_names: Optional[dict[int, str]] = None,
+) -> tuple[np.ndarray, list[str]]:
+    """256개 terrain.bmp 팔레트 인덱스를 유효한 육지 지형 카테고리 ID로 매핑하는 LUT를 생성.
+
+    반환: (cat_id_by_palette_index[256], cat_names_by_id)
+      - cat_id 0은 '육지 지형 아님(unknown/물/미정의)'을 의미한다.
+      - cat_id 1..M은 cat_names_by_id[cat_id] 육지 지형 이름에 대응한다.
+    """
+    water_names = set(_DEFAULT_WATER_TERRAINS)
+    for cat in terrain_categories:
+        if cat.is_water or cat.naval_terrain:
+            water_names.add(cat.name)
+
+    cat_names: list[str] = [""]  # index 0 reserved for ignored/water/unknown
+    name_to_id: dict[str, int] = {}
+    lut = np.zeros(256, dtype=np.int32)
+
+    def _register_land(name: str) -> int:
+        cid = name_to_id.get(name)
+        if cid is None:
+            cid = len(cat_names)
+            cat_names.append(name)
+            name_to_id[name] = cid
+        return cid
+
+    if terrain_index_names:
+        for idx, raw_name in terrain_index_names.items():
+            if not (0 <= int(idx) <= 255) or not raw_name:
+                continue
+            for part in str(raw_name).split("/"):
+                cand = part.strip()
+                if not cand or cand == "unknown" or cand in water_names:
+                    continue
+                lut[int(idx)] = _register_land(cand)
+                break
+    else:
+        for idx, cat in enumerate(terrain_categories[:256]):
+            if cat.is_water or cat.naval_terrain or cat.name == "unknown" or cat.name in water_names:
+                continue
+            lut[idx] = _register_land(cat.name)
+
+    return lut, cat_names
+
+
 def find_dominant_terrains_batch(
     provinces_arr: np.ndarray,
     terrain_arr: Optional[np.ndarray],
     target_rgbs: list[tuple[int, int, int]],
     terrain_categories: list[TerrainCategory],
     *,
+    terrain_index_names: Optional[dict[int, str]] = None,
     packed: Optional[np.ndarray] = None,
 ) -> dict[tuple[int, int, int], str]:
-    """여러 신규 RGB의 최빈 지형을 단 한 번의 패스로 일괄 추론 (O(K*N) -> O(N))."""
+    """여러 신규 RGB의 최빈 육지 지형을 단 한 번의 패스로 일괄 추론 (O(K*N) -> O(N))."""
     if not target_rgbs:
         return {}
     if terrain_arr is None:
         return {rgb: "plains" for rgb in target_rgbs}
     if terrain_arr.ndim != 2:
         return {
-            rgb: find_dominant_terrain(provinces_arr, terrain_arr, rgb, terrain_categories)
+            rgb: find_dominant_terrain(
+                provinces_arr,
+                terrain_arr,
+                rgb,
+                terrain_categories,
+                terrain_index_names=terrain_index_names,
+            )
             for rgb in target_rgbs
         }
 
     if packed is None:
         packed = rgb_to_int(provinces_arr)
+
+    palette_cat_lut, cat_names = _build_palette_to_land_terrain_lut(
+        terrain_categories, terrain_index_names
+    )
+    if len(cat_names) <= 1:
+        return {rgb: "plains" for rgb in target_rgbs}
 
     lut = np.full(1 << 24, -1, dtype=np.int32)
     packed_targets = np.fromiter(
@@ -177,23 +245,27 @@ def find_dominant_terrains_batch(
         return result
 
     hit_groups = flat_groups[hit_indices]
-    hit_terrains = terrain_arr.ravel()[hit_indices].astype(np.int32)
-    combined = (hit_groups << 8) | hit_terrains
+    hit_cat_ids = palette_cat_lut[terrain_arr.ravel()[hit_indices]]
+    valid_land = hit_cat_ids > 0
+    if not np.any(valid_land):
+        return result
+
+    hit_groups = hit_groups[valid_land]
+    hit_cat_ids = hit_cat_ids[valid_land]
+    combined = (hit_groups << 8) | hit_cat_ids
     uniq_comb, counts = np.unique(combined, return_counts=True)
 
     best_count_by_group: dict[int, tuple[int, int]] = {}
     for comb_val, cnt in zip(uniq_comb.tolist(), counts.tolist()):
         grp = comb_val >> 8
-        t_idx = comb_val & 0xFF
+        cid = comb_val & 0xFF
         prev = best_count_by_group.get(grp)
         if prev is None or cnt > prev[0]:
-            best_count_by_group[grp] = (cnt, t_idx)
+            best_count_by_group[grp] = (cnt, cid)
 
-    for grp, (_cnt, idx) in best_count_by_group.items():
-        if 0 <= idx < len(terrain_categories):
-            cat = terrain_categories[idx]
-            if not cat.is_water:
-                result[target_rgbs[grp]] = cat.name
+    for grp, (_cnt, cid) in best_count_by_group.items():
+        if 0 < cid < len(cat_names):
+            result[target_rgbs[grp]] = cat_names[cid]
     return result
 
 
@@ -202,12 +274,10 @@ def find_dominant_terrain(
     terrain_arr: Optional[np.ndarray],
     target_rgb: tuple[int, int, int],
     terrain_categories: list[TerrainCategory],
+    *,
+    terrain_index_names: Optional[dict[int, str]] = None,
 ) -> str:
-    """target_rgb가 차지하는 픽셀들의 terrain.bmp 최빈 지형 이름.
-
-    terrain_arr가 8bit indexed (H,W)인 경우에만 의미 있음.
-    RGB 모드인 경우 색상-카테고리 매칭을 시도한다.
-    """
+    """target_rgb가 차지하는 픽셀들의 terrain.bmp 최빈 육지 지형 이름."""
     if terrain_arr is None:
         return "plains"
 
@@ -221,31 +291,31 @@ def find_dominant_terrain(
         return "plains"
 
     if terrain_arr.ndim == 2:
-        # 8bit palette index
         values = terrain_arr[mask]
         if values.size == 0:
             return "plains"
-        idx, _ = Counter(values.tolist()).most_common(1)[0]
-        # palette index → 카테고리 이름 매핑은 어렵다.
-        # HOI4 바닐라에서 인덱스 순서가 00_terrain.txt 카테고리 순서와 일치하는 편이라
-        # 안전하게 해당 인덱스를 카테고리 이름으로 매핑한다(없으면 plains).
-        if 0 <= idx < len(terrain_categories):
-            cat = terrain_categories[idx]
-            if not cat.is_water:
-                return cat.name
-        return "plains"
+        palette_cat_lut, cat_names = _build_palette_to_land_terrain_lut(
+            terrain_categories, terrain_index_names
+        )
+        if len(cat_names) <= 1:
+            return "plains"
+        cat_ids = palette_cat_lut[values]
+        cat_ids = cat_ids[cat_ids > 0]
+        if cat_ids.size == 0:
+            return "plains"
+        counts = np.bincount(cat_ids, minlength=len(cat_names))
+        best_cid = int(np.argmax(counts[1:]) + 1)
+        return cat_names[best_cid] if counts[best_cid] > 0 else "plains"
     else:
-        # RGB. 각 픽셀 RGB를 카테고리 색상과 매칭.
+        # RGB. 각 픽셀 RGB를 카테고리 색상과 매칭 (unknown 및 수역 제외).
         pixels = terrain_arr[mask]  # (N, 3)
-        # 가장 많은 RGB 찾기
         packed = rgb_to_int(pixels)
         most_common, _ = Counter(packed.tolist()).most_common(1)[0]
         most_rgb = int_to_rgb(int(most_common))
-        # 가장 가까운 카테고리 찾기
         best = None
         best_dist = 1e18
         for cat in terrain_categories:
-            if cat.color is None or cat.is_water:
+            if cat.color is None or cat.is_water or cat.naval_terrain or cat.name == "unknown":
                 continue
             cr, cg, cb = cat.color
             d = (cr - most_rgb[0]) ** 2 + (cg - most_rgb[1]) ** 2 + (cb - most_rgb[2]) ** 2
