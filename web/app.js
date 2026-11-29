@@ -119,6 +119,8 @@ const state = {
   activeStrokeKind: null,
   provinceBordersDirty: true,
   provinceBorderDirtyBounds: null,
+  stateBorderDirtyBounds: null,
+  stateBorderFullDirty: true,
   provinceBorderRgb: [255, 255, 255],
   stateBorderRgb: [255, 255, 255],
   countryBorderRgb: [255, 255, 0],
@@ -1579,6 +1581,17 @@ function setPixelRaw(x, y, r, g, b) {
   state.regionImageDirty = true;
   state.stateBordersDirty = true;
   state.stateBorderImageData = null;
+  if (!state.stateBorderFullDirty) {
+    const sb = state.stateBorderDirtyBounds;
+    if (!sb) {
+      state.stateBorderDirtyBounds = { minX: x, minY: y, maxX: x, maxY: y };
+    } else {
+      if (x < sb.minX) sb.minX = x;
+      if (y < sb.minY) sb.minY = y;
+      if (x > sb.maxX) sb.maxX = x;
+      if (y > sb.maxY) sb.maxY = y;
+    }
+  }
 }
 
 function getTerrainIndex(x, y) {
@@ -2149,19 +2162,13 @@ function initProvinceBorderRenderer() {
     uniform vec3 u_state_color;
     out vec4 out_color;
 
-    bool differs(ivec2 a, ivec2 b) {
-      return any(notEqual(
-        texelFetch(u_provinces, a, 0).rgb,
-        texelFetch(u_provinces, b, 0).rgb
-      ));
-    }
-
-    bool differsState(ivec2 a, ivec2 b) {
-      vec3 first = texelFetch(u_states, a, 0).rgb;
-      vec3 second = texelFetch(u_states, b, 0).rgb;
-      bool either_assigned = any(greaterThan(first, vec3(0.0))) ||
-                             any(greaterThan(second, vec3(0.0)));
-      return either_assigned && any(notEqual(first, second));
+    bool differsFromCenter(vec3 center, ivec2 neighbor, bool state_layer, bool center_assigned) {
+      if (state_layer) {
+        vec3 second = texelFetch(u_states, neighbor, 0).rgb;
+        bool either_assigned = center_assigned || any(greaterThan(second, vec3(0.0)));
+        return either_assigned && any(notEqual(center, second));
+      }
+      return any(notEqual(center, texelFetch(u_provinces, neighbor, 0).rgb));
     }
 
     float layerAlpha(
@@ -2171,47 +2178,59 @@ function initProvinceBorderRenderer() {
       float line_width,
       bool state_layer
     ) {
-      vec2 uv = (map_point + vec2(0.5)) / vec2(u_map_size);
-      float mask_coverage = state_layer
-        ? textureLod(u_state_border_mask, uv, lod).r
-        : textureLod(u_border_mask, uv, lod).r;
-      float mip_alpha = clamp(
-        mask_coverage * line_width / max(u_zoom, 0.02),
-        0.0,
-        1.0
-      );
-      float alpha = mip_alpha;
-      if (physical_zoom > 0.75) {
-        ivec2 cell = ivec2(floor(map_point));
-        vec2 inside = fract(map_point);
-        float distance_px = 1.0e20;
-        if (cell.x > 0 && (state_layer
-            ? differsState(cell, cell + ivec2(-1, 0))
-            : differs(cell, cell + ivec2(-1, 0)))) {
-          distance_px = min(distance_px, inside.x * u_zoom);
-        }
-        if (cell.x + 1 < u_map_size.x && (state_layer
-            ? differsState(cell, cell + ivec2(1, 0))
-            : differs(cell, cell + ivec2(1, 0)))) {
-          distance_px = min(distance_px, (1.0 - inside.x) * u_zoom);
-        }
-        if (cell.y > 0 && (state_layer
-            ? differsState(cell, cell + ivec2(0, -1))
-            : differs(cell, cell + ivec2(0, -1)))) {
-          distance_px = min(distance_px, inside.y * u_zoom);
-        }
-        if (cell.y + 1 < u_map_size.y && (state_layer
-            ? differsState(cell, cell + ivec2(0, 1))
-            : differs(cell, cell + ivec2(0, 1)))) {
-          distance_px = min(distance_px, (1.0 - inside.y) * u_zoom);
-        }
-        float feather = max(0.5 / u_device_scale, 0.12);
-        float half_width = line_width * 0.5;
-        float exact_alpha = clamp(
-          (half_width + feather - distance_px) / (2.0 * feather),
+      float mip_alpha = 0.0;
+      if (physical_zoom < 1.25) {
+        vec2 uv = (map_point + vec2(0.5)) / vec2(u_map_size);
+        float mask_coverage = state_layer
+          ? textureLod(u_state_border_mask, uv, lod).r
+          : textureLod(u_border_mask, uv, lod).r;
+        mip_alpha = clamp(
+          mask_coverage * line_width / max(u_zoom, 0.02),
           0.0,
           1.0
         );
+      }
+      float alpha = mip_alpha;
+      if (physical_zoom > 0.75) {
+        float feather = max(0.5 / u_device_scale, 0.12);
+        float half_width = line_width * 0.5;
+        float limit_px = half_width + feather;
+        vec2 inside = fract(map_point);
+        float left_px = inside.x * u_zoom;
+        float right_px = (1.0 - inside.x) * u_zoom;
+        float top_px = inside.y * u_zoom;
+        float bottom_px = (1.0 - inside.y) * u_zoom;
+        float exact_alpha = 0.0;
+        if (left_px < limit_px || right_px < limit_px ||
+            top_px < limit_px || bottom_px < limit_px) {
+          ivec2 cell = ivec2(floor(map_point));
+          vec3 center = state_layer
+            ? texelFetch(u_states, cell, 0).rgb
+            : texelFetch(u_provinces, cell, 0).rgb;
+          bool center_assigned = state_layer && any(greaterThan(center, vec3(0.0)));
+          float distance_px = 1.0e20;
+          if (left_px < limit_px && cell.x > 0 &&
+              differsFromCenter(center, cell + ivec2(-1, 0), state_layer, center_assigned)) {
+            distance_px = left_px;
+          }
+          if (right_px < limit_px && right_px < distance_px && cell.x + 1 < u_map_size.x &&
+              differsFromCenter(center, cell + ivec2(1, 0), state_layer, center_assigned)) {
+            distance_px = right_px;
+          }
+          if (top_px < limit_px && top_px < distance_px && cell.y > 0 &&
+              differsFromCenter(center, cell + ivec2(0, -1), state_layer, center_assigned)) {
+            distance_px = top_px;
+          }
+          if (bottom_px < limit_px && bottom_px < distance_px && cell.y + 1 < u_map_size.y &&
+              differsFromCenter(center, cell + ivec2(0, 1), state_layer, center_assigned)) {
+            distance_px = bottom_px;
+          }
+          exact_alpha = clamp(
+            (limit_px - distance_px) / (2.0 * feather),
+            0.0,
+            1.0
+          );
+        }
         alpha = mix(
           mip_alpha,
           exact_alpha,
@@ -2250,11 +2269,35 @@ function initProvinceBorderRenderer() {
   `;
 
   try {
+    const maskProgram = createBorderProgram(gl, fullscreenVertex, maskFragment);
+    const screenProgram = createBorderProgram(gl, fullscreenVertex, screenFragment);
     provinceBorderRenderer = {
       available: true,
       gl,
-      maskProgram: createBorderProgram(gl, fullscreenVertex, maskFragment),
-      screenProgram: createBorderProgram(gl, fullscreenVertex, screenFragment),
+      maskProgram,
+      screenProgram,
+      maskUniforms: {
+        provinces: gl.getUniformLocation(maskProgram, 'u_provinces'),
+        stateLayer: gl.getUniformLocation(maskProgram, 'u_state_layer'),
+        mapSize: gl.getUniformLocation(maskProgram, 'u_map_size'),
+      },
+      screenUniforms: {
+        provinces: gl.getUniformLocation(screenProgram, 'u_provinces'),
+        borderMask: gl.getUniformLocation(screenProgram, 'u_border_mask'),
+        states: gl.getUniformLocation(screenProgram, 'u_states'),
+        stateBorderMask: gl.getUniformLocation(screenProgram, 'u_state_border_mask'),
+        mapSize: gl.getUniformLocation(screenProgram, 'u_map_size'),
+        pan: gl.getUniformLocation(screenProgram, 'u_pan'),
+        zoom: gl.getUniformLocation(screenProgram, 'u_zoom'),
+        deviceScale: gl.getUniformLocation(screenProgram, 'u_device_scale'),
+        framebufferHeight: gl.getUniformLocation(screenProgram, 'u_framebuffer_height'),
+        lineWidth: gl.getUniformLocation(screenProgram, 'u_line_width'),
+        stateLineWidth: gl.getUniformLocation(screenProgram, 'u_state_line_width'),
+        showProvince: gl.getUniformLocation(screenProgram, 'u_show_province'),
+        showState: gl.getUniformLocation(screenProgram, 'u_show_state'),
+        provinceColor: gl.getUniformLocation(screenProgram, 'u_province_color'),
+        stateColor: gl.getUniformLocation(screenProgram, 'u_state_color'),
+      },
       provinceTexture: gl.createTexture(),
       maskTexture: gl.createTexture(),
       maskFramebuffer: gl.createFramebuffer(),
@@ -2266,6 +2309,8 @@ function initProvinceBorderRenderer() {
       height: 0,
       textureReady: false,
       stateTextureReady: false,
+      maskMipmapDirty: false,
+      stateMaskMipmapDirty: false,
     };
   } catch (error) {
     console.error('province border WebGL initialization failed', error);
@@ -2420,9 +2465,62 @@ function uploadProvinceBorderPixels(renderer, bounds) {
   return area;
 }
 
-function uploadStateBorderPixels(renderer) {
+let stateBorderColor32Cache = null;
+let stateBorderColor32MaxPid = -1;
+function invalidateStateBorderColorCache() {
+  stateBorderColor32Cache = null;
+  stateBorderColor32MaxPid = -1;
+}
+function getStateBorderColors32(maxPid) {
+  if (stateBorderColor32Cache && stateBorderColor32MaxPid >= maxPid) {
+    return stateBorderColor32Cache;
+  }
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+  const colors = new Uint32Array(maxPid + 1);
+  colors.fill(pack32(0, 0, 0));
+  for (const [pid, areaId] of state.assignments) {
+    if (pid <= 0 || pid > maxPid || areaId === undefined || areaId === null) continue;
+    const area = state.stateById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    colors[pid] = pack32(base[0], base[1], base[2]);
+  }
+  stateBorderColor32Cache = colors;
+  stateBorderColor32MaxPid = maxPid;
+  return colors;
+}
+
+function uploadStateBorderPixels(renderer, bounds = null) {
   const { gl } = renderer;
   ensureStateBorderTextures(renderer);
+  const area = renderer.stateTextureReady
+    ? normalizedProvinceBorderBounds(bounds)
+    : null;
+  gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  if (area) {
+    const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+    const color32ByPid = getStateBorderColors32(maxPid);
+    const pixels = new Uint8Array(area.width * area.height * 4);
+    const pixels32 = new Uint32Array(pixels.buffer);
+    const mapWidth = state.width;
+    let dstIdx = 0;
+    for (let row = 0; row < area.height; row++) {
+      let srcIdx = (area.y0 + row) * mapWidth + area.x0;
+      for (let col = 0; col < area.width; col++) {
+        pixels32[dstIdx++] = color32ByPid[pids[srcIdx++]];
+      }
+    }
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, area.x0, area.y0, area.width, area.height,
+      gl.RGBA, gl.UNSIGNED_BYTE, pixels,
+    );
+    return area;
+  }
+
   const canReuseStateImage = (
     !state.stateImageDirty &&
     state.stateImageData &&
@@ -2433,14 +2531,13 @@ function uploadStateBorderPixels(renderer) {
   const borderImg = canReuseStateImage
     ? state.stateImageData
     : buildAreaImageData(state.assignments, state.stateById, null);
-  gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texSubImage2D(
     gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
     gl.RGBA, gl.UNSIGNED_BYTE, borderImg.data,
   );
   state.stateBorderImageData = null;
   renderer.stateTextureReady = true;
+  return null;
 }
 
 function rebuildProvinceBorderMask(
@@ -2451,7 +2548,7 @@ function rebuildProvinceBorderMask(
   maskFramebuffer = renderer.maskFramebuffer,
   stateLayer = false,
 ) {
-  const { gl } = renderer;
+  const { gl, maskUniforms } = renderer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, maskFramebuffer);
   gl.viewport(0, 0, state.width, state.height);
   gl.disable(gl.BLEND);
@@ -2465,27 +2562,43 @@ function rebuildProvinceBorderMask(
   gl.bindVertexArray(renderer.vertexArray);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.maskProgram, 'u_provinces'), 0);
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.maskProgram, 'u_state_layer'),
-    stateLayer ? 1 : 0,
-  );
-  gl.uniform2i(
-    gl.getUniformLocation(renderer.maskProgram, 'u_map_size'),
-    state.width,
-    state.height,
-  );
+  gl.uniform1i(maskUniforms.provinces, 0);
+  gl.uniform1i(maskUniforms.stateLayer, stateLayer ? 1 : 0);
+  gl.uniform2i(maskUniforms.mapSize, state.width, state.height);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.disable(gl.SCISSOR_TEST);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-  gl.bindTexture(gl.TEXTURE_2D, maskTexture);
-  gl.generateMipmap(gl.TEXTURE_2D);
+  const physicalZoom = state.zoom * Math.max(1, window.devicePixelRatio || 1);
+  if (physicalZoom < 1.25) {
+    gl.bindTexture(gl.TEXTURE_2D, maskTexture);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    if (stateLayer) renderer.stateMaskMipmapDirty = false;
+    else renderer.maskMipmapDirty = false;
+  } else {
+    if (stateLayer) renderer.stateMaskMipmapDirty = true;
+    else renderer.maskMipmapDirty = true;
+  }
 }
 
 function renderProvinceBorders(renderer) {
-  const { gl } = renderer;
+  const { gl, screenUniforms } = renderer;
   const deviceScale = Math.max(1, window.devicePixelRatio || 1);
+  const physicalZoom = state.zoom * deviceScale;
+  const showProvince = $('#layer-province-border-toggle')?.checked ? 1 : 0;
+  const showState = $('#layer-state-border-toggle')?.checked ? 1 : 0;
+  if (physicalZoom < 1.25) {
+    if (showProvince && renderer.maskMipmapDirty) {
+      gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      renderer.maskMipmapDirty = false;
+    }
+    if (showState && renderer.stateMaskMipmapDirty) {
+      gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      renderer.stateMaskMipmapDirty = false;
+    }
+  }
   const cssWidth = Math.max(1, provinceBorderCanvas.clientWidth);
   const cssHeight = Math.max(1, provinceBorderCanvas.clientHeight);
   const bufferWidth = Math.max(1, Math.round(cssWidth * deviceScale));
@@ -2506,70 +2619,39 @@ function renderProvinceBorders(renderer) {
 
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, renderer.provinceTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_provinces'), 0);
+  gl.uniform1i(screenUniforms.provinces, 0);
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_border_mask'), 1);
+  gl.uniform1i(screenUniforms.borderMask, 1);
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_states'), 2);
+  gl.uniform1i(screenUniforms.states, 2);
   gl.activeTexture(gl.TEXTURE3);
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_state_border_mask'), 3,
-  );
-  gl.uniform2i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_map_size'),
-    state.width,
-    state.height,
-  );
-  gl.uniform2f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_pan'),
-    state.panX,
-    state.panY,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_zoom'),
-    state.zoom,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_device_scale'),
-    deviceScale,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_framebuffer_height'),
-    bufferHeight,
-  );
+  gl.uniform1i(screenUniforms.stateBorderMask, 3);
+  gl.uniform2i(screenUniforms.mapSize, state.width, state.height);
+  gl.uniform2f(screenUniforms.pan, state.panX, state.panY);
+  gl.uniform1f(screenUniforms.zoom, state.zoom);
+  gl.uniform1f(screenUniforms.deviceScale, deviceScale);
+  gl.uniform1f(screenUniforms.framebufferHeight, bufferHeight);
   const widthInput = $('#layer-province-border-width');
   const lineWidth = Math.max(0.1, Number(widthInput?.value) || 0.65);
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_line_width'),
-    lineWidth,
-  );
+  gl.uniform1f(screenUniforms.lineWidth, lineWidth);
   const stateWidthInput = $('#layer-state-border-width');
   const stateLineWidth = Math.max(0.1, Number(stateWidthInput?.value) || 2.5);
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_state_line_width'),
-    stateLineWidth,
-  );
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_show_province'),
-    $('#layer-province-border-toggle')?.checked ? 1 : 0,
-  );
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_show_state'),
-    $('#layer-state-border-toggle')?.checked ? 1 : 0,
-  );
+  gl.uniform1f(screenUniforms.stateLineWidth, stateLineWidth);
+  gl.uniform1i(screenUniforms.showProvince, showProvince);
+  gl.uniform1i(screenUniforms.showState, showState);
   const provColor = state.provinceBorderRgb || [255, 255, 255];
   gl.uniform3f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_province_color'),
+    screenUniforms.provinceColor,
     provColor[0] / 255,
     provColor[1] / 255,
     provColor[2] / 255,
   );
   const stColor = state.stateBorderRgb || [255, 255, 255];
   gl.uniform3f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_state_color'),
+    screenUniforms.stateColor,
     stColor[0] / 255,
     stColor[1] / 255,
     stColor[2] / 255,
@@ -2871,16 +2953,16 @@ function markSelectionOverlayMaskDirty() {
   scheduleSelectionOverlayRender();
 }
 
-function addProvinceBorderDirtyBounds(points) {
+function computePointBounds(points) {
   if (!points || points.length === 0 || points.length > 500000) {
-    state.provinceBorderDirtyBounds = null;
-    return;
+    return null;
   }
   let minX = state.width;
   let minY = state.height;
   let maxX = -1;
   let maxY = -1;
-  for (const point of points) {
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i];
     const x = point[0];
     const y = point[1];
     if (x < minX) minX = x;
@@ -2888,16 +2970,24 @@ function addProvinceBorderDirtyBounds(points) {
     if (x > maxX) maxX = x;
     if (y > maxY) maxY = y;
   }
-  if (maxX < 0) return;
-  const current = state.provinceBorderDirtyBounds;
+  return maxX >= 0 ? { minX, minY, maxX, maxY } : null;
+}
+
+function mergeBoundsInto(current, bounds) {
+  if (!bounds) return null;
   if (!current) {
-    state.provinceBorderDirtyBounds = { minX, minY, maxX, maxY };
-  } else {
-    current.minX = Math.min(current.minX, minX);
-    current.minY = Math.min(current.minY, minY);
-    current.maxX = Math.max(current.maxX, maxX);
-    current.maxY = Math.max(current.maxY, maxY);
+    return {
+      minX: bounds.minX,
+      minY: bounds.minY,
+      maxX: bounds.maxX,
+      maxY: bounds.maxY,
+    };
   }
+  if (bounds.minX < current.minX) current.minX = bounds.minX;
+  if (bounds.minY < current.minY) current.minY = bounds.minY;
+  if (bounds.maxX > current.maxX) current.maxX = bounds.maxX;
+  if (bounds.maxY > current.maxY) current.maxY = bounds.maxY;
+  return current;
 }
 
 function scheduleProvinceBorderRender() {
@@ -2914,26 +3004,44 @@ function scheduleProvinceBorderRender() {
 }
 
 function markProvinceBordersDirty(points = null) {
-  impassableOverlay.invalidate();
+  const bounds = computePointBounds(points);
+  if (bounds) {
+    impassableOverlay.patchBounds(bounds);
+  } else {
+    impassableOverlay.invalidate();
+  }
   provinceSearch.clear();
   provinceIdOverlay.invalidate();
   countryOverlay.invalidate();
   const wasDirty = state.provinceBordersDirty;
   state.provinceBordersDirty = true;
-  if (!points || (wasDirty && state.provinceBorderDirtyBounds === null)) {
+  if (!bounds || (wasDirty && state.provinceBorderDirtyBounds === null)) {
     state.provinceBorderDirtyBounds = null;
   } else {
-    addProvinceBorderDirtyBounds(points);
+    state.provinceBorderDirtyBounds = mergeBoundsInto(
+      state.provinceBorderDirtyBounds, bounds,
+    );
   }
   state.stateBordersDirty = true;
   state.stateBorderImageData = null;
+  if (!bounds) {
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
+  } else if (!state.stateBorderFullDirty) {
+    state.stateBorderDirtyBounds = mergeBoundsInto(
+      state.stateBorderDirtyBounds, bounds,
+    );
+  }
   scheduleProvinceBorderRender();
 }
 
 function markStateBordersDirty() {
+  invalidateStateBorderColorCache();
   impassableOverlay.invalidate();
   countryOverlay.invalidate();
   state.stateBordersDirty = true;
+  state.stateBorderFullDirty = true;
+  state.stateBorderDirtyBounds = null;
   state.stateBorderImageData = null;
   scheduleProvinceBorderRender();
 }
@@ -2967,16 +3075,21 @@ function refreshProvinceBorders(force = false) {
       state.provinceBorderDirtyBounds = null;
     }
     if (stateEnabled && (state.stateBordersDirty || !renderer.stateTextureReady)) {
-      uploadStateBorderPixels(renderer);
+      const stateBounds = state.stateBorderFullDirty
+        ? null
+        : state.stateBorderDirtyBounds;
+      const stateArea = uploadStateBorderPixels(renderer, stateBounds);
       rebuildProvinceBorderMask(
         renderer,
-        null,
+        stateArea,
         renderer.stateTexture,
         renderer.stateMaskTexture,
         renderer.stateMaskFramebuffer,
         true,
       );
       state.stateBordersDirty = false;
+      state.stateBorderFullDirty = false;
+      state.stateBorderDirtyBounds = null;
     }
     if (force || renderer.textureReady || renderer.stateTextureReady) {
       renderProvinceBorders(renderer);
@@ -4386,34 +4499,39 @@ async function scanXcrossingsNear(pixels) {
   if (!state.loaded || !pixels || pixels.length === 0) return;
   const r = await window.pywebview.api.scan_xcrossings_near(pixels);
   if (!r || !r.ok) return;
-  // 새로 발견된 X-crossing을 기존 리스트에 누적 (중복 제거)
-  const existing = new Set(state.xcrossings.map(([x, y]) => `${x},${y}`));
+  const coords = r.coords || [];
+  if (state.xcrossings.length === 0 && coords.length === 0) {
+    return;
+  }
+  const packXY = (x, y) => x * 65536 + y;
+  const existing = new Set();
+  for (let i = 0; i < state.xcrossings.length; i++) {
+    const pt = state.xcrossings[i];
+    existing.add(packXY(pt[0], pt[1]));
+  }
   const merged = state.xcrossings.slice();
-  for (const [x, y] of r.coords) {
-    const key = `${x},${y}`;
+  const stillValid = new Set();
+  for (let i = 0; i < coords.length; i++) {
+    const [x, y] = coords[i];
+    const key = packXY(x, y);
+    stillValid.add(key);
     if (!existing.has(key)) {
       merged.push([x, y]);
       existing.add(key);
     }
   }
-  // 변경된 영역에서 사라진 것은 제거 (이전엔 X였는데 그 후 다른 색이 칠해져서 해소된 경우)
-  // → 후보 픽셀 주변의 좌상단 좌표를 모아 재검사
   const candidateKeys = new Set();
-  for (const p of pixels) {
-    for (let dx = -1; dx <= 0; dx++) {
-      for (let dy = -1; dy <= 0; dy++) {
-        candidateKeys.add(`${p[0]+dx},${p[1]+dy}`);
-      }
-    }
+  for (let i = 0; i < pixels.length; i++) {
+    const px = pixels[i][0];
+    const py = pixels[i][1];
+    candidateKeys.add(packXY(px - 1, py - 1));
+    candidateKeys.add(packXY(px - 1, py));
+    candidateKeys.add(packXY(px, py - 1));
+    candidateKeys.add(packXY(px, py));
   }
-  const stillValid = new Set(r.coords.map(([x, y]) => `${x},${y}`));
   const filtered = merged.filter(([x, y]) => {
-    const key = `${x},${y}`;
-    if (candidateKeys.has(key)) {
-      // 후보 영역 내라면 stillValid에 있어야만 유지
-      return stillValid.has(key);
-    }
-    return true; // 후보 외 좌표는 그대로
+    const key = packXY(x, y);
+    return candidateKeys.has(key) ? stillValid.has(key) : true;
   });
   setXcrossings(filtered);
   if (r.count > 0) {
@@ -6524,9 +6642,16 @@ async function syncRiversChangesToBackend(changes) {
 }
 
 async function syncPixelGroupToBackend(changes) {
-  // changes 는 [[x, y, r, g, b], ...] (적용해야 할 RGB)
-  // RGB별로 그룹핑해서 apply_stroke 여러 번 호출 (호수/바다 보호는 OFF로 보내야
-  // 정확히 되돌릴 수 있다 — undo는 사용자 의도와 무관하게 정확 복원이 우선).
+  if (!changes || changes.length === 0) return;
+  if (typeof window.pywebview.api.apply_province_changes === 'function') {
+    try {
+      await window.pywebview.api.apply_province_changes(changes);
+      return;
+    } catch (err) {
+      console.error('undo/redo batch backend sync failed', err);
+      return;
+    }
+  }
   const byColor = new Map();
   for (const [x, y, r, g, b] of changes) {
     const k = rgbKey(r, g, b);
@@ -6535,7 +6660,6 @@ async function syncPixelGroupToBackend(changes) {
   }
   for (const { rgb, pixels } of byColor.values()) {
     try {
-      // Undo/Redo는 부모 카운터에 영향 주지 않도록 track_parents=false
       await window.pywebview.api.apply_stroke(pixels, rgb, false, false, null, false);
     } catch (err) {
       console.error('undo/redo backend sync failed', err);
@@ -6842,6 +6966,9 @@ async function applyLoadedMap(result) {
   state.stateImageDirty = true;
   state.stateBorderImageData = null;
   state.stateBordersDirty = true;
+  state.stateBorderFullDirty = true;
+  state.stateBorderDirtyBounds = null;
+  invalidateStateBorderColorCache();
   setXcrossings([]);  // 마커 초기화
   setOnePxMarkers([]);
   clearExclaveMarkers();
@@ -7927,6 +8054,8 @@ window.addEventListener('pywebviewready', () => {
     state.provinceBordersDirty = true;
     state.provinceBorderDirtyBounds = null;
     state.stateBordersDirty = true;
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
     state.stateBorderImageData = null;
     provinceBorderCanvas.style.display = 'none';
     setStatus('GPU 경계 렌더러가 일시 중단되었습니다.');
@@ -7936,6 +8065,8 @@ window.addEventListener('pywebviewready', () => {
     state.provinceBordersDirty = true;
     state.provinceBorderDirtyBounds = null;
     state.stateBordersDirty = true;
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
     state.stateBorderImageData = null;
     refreshProvinceBorders(true);
   });

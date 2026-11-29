@@ -161,13 +161,15 @@ def find_best_absorber_rgb(
     arr: np.ndarray,
     target_rgb: RgbTuple,
     protected_rgbs: set[RgbTuple],
+    flat_idx: Optional[np.ndarray] = None,
 ) -> Optional[RgbTuple]:
     """target_rgb 영역의 4방향 인접 RGB 중 공유 경계가 가장 긴 비-보호 RGB."""
     if arr.ndim != 3 or arr.shape[2] != 3:
         return None
     h, w = arr.shape[:2]
     tr, tg, tb = int(target_rgb[0]), int(target_rgb[1]), int(target_rgb[2])
-    flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
+    if flat_idx is None:
+        flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
     if flat_idx.size == 0:
         return None
 
@@ -232,11 +234,13 @@ def absorb_province(
     arr: np.ndarray,
     target_rgb: RgbTuple,
     absorber_rgb: RgbTuple,
+    flat_idx: Optional[np.ndarray] = None,
 ) -> list[list[int]]:
     """target_rgb 픽셀을 모두 absorber_rgb로 덮어쓴다."""
     tr, tg, tb = int(target_rgb[0]), int(target_rgb[1]), int(target_rgb[2])
     ar, ag, ab = int(absorber_rgb[0]), int(absorber_rgb[1]), int(absorber_rgb[2])
-    flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
+    if flat_idx is None:
+        flat_idx = _find_rgb_flat_indices(arr, tr, tg, tb)
     if flat_idx.size == 0:
         return []
 

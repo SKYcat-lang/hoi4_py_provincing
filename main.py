@@ -117,6 +117,7 @@ from core.validators import (
 )
 from core.split import split_region
 from core.delete import (
+    _find_rgb_flat_indices,
     absorb_province,
     compute_absorption_map,
     find_best_absorber_rgb,
@@ -211,7 +212,63 @@ class Api(BuildingApi):
         # key=새 RGB tuple, value={옛 RGB tuple: 픽셀 수}
         # 저장 시 가장 많이 잡아먹은 옛 RGB의 부모 프로빈스로부터 region/state 상속.
         self.parent_pixel_counts: dict[tuple[int, int, int], dict[tuple[int, int, int], int]] = {}
+        self._province_index_sig: Optional[tuple[int, int, int, int]] = None
+        self._province_by_rgb: dict[tuple[int, int, int], Province] = {}
+        self._province_by_id: dict[int, Province] = {}
+        self._lake_rgbs: set[tuple[int, int, int]] = set()
+        self._sea_rgbs: set[tuple[int, int, int]] = set()
+        self._lake_sea_rgbs: set[tuple[int, int, int]] = set()
         self._lock = threading.Lock()
+
+    def _invalidate_province_index(self) -> None:
+        self._province_index_sig = None
+
+    def _ensure_province_index(self) -> None:
+        provs = self.provinces
+        if not provs:
+            sig = (id(provs), 0, 0, 0)
+            if self._province_index_sig == sig:
+                return
+            self._province_by_rgb = {}
+            self._province_by_id = {}
+            self._lake_rgbs = set()
+            self._sea_rgbs = set()
+            self._lake_sea_rgbs = set()
+            self._province_index_sig = sig
+            return
+        sig = (id(provs), len(provs), id(provs[0]), id(provs[-1]))
+        if self._province_index_sig == sig:
+            return
+        by_rgb: dict[tuple[int, int, int], Province] = {}
+        by_id: dict[int, Province] = {}
+        lakes: set[tuple[int, int, int]] = set()
+        seas: set[tuple[int, int, int]] = set()
+        for p in provs:
+            rgb = (p.r, p.g, p.b)
+            by_rgb[rgb] = p
+            by_id[p.id] = p
+            if p.type == "lake":
+                lakes.add(rgb)
+            elif p.type == "sea":
+                seas.add(rgb)
+        self._province_by_rgb = by_rgb
+        self._province_by_id = by_id
+        self._lake_rgbs = lakes
+        self._sea_rgbs = seas
+        self._lake_sea_rgbs = lakes | seas
+        self._province_index_sig = sig
+
+    def _protected_rgbs(
+        self, respect_lakes: bool, respect_sea: bool
+    ) -> set[tuple[int, int, int]]:
+        if not respect_lakes and not respect_sea:
+            return set()
+        self._ensure_province_index()
+        if respect_lakes and respect_sea:
+            return self._lake_sea_rgbs
+        if respect_lakes:
+            return self._lake_rgbs
+        return self._sea_rgbs
 
     # -------- 파일 다이얼로그 ----------
 
@@ -432,7 +489,9 @@ class Api(BuildingApi):
                 self.rivers_dirty = False
                 self.supply_dirty = False
 
-                self.color_pool = ColorPool(p.rgb for p in self.provinces)
+                self._invalidate_province_index()
+                self._ensure_province_index()
+                self.color_pool = ColorPool(self._province_by_rgb.keys())
 
                 # 초기 스테이트 할당: 기존 state 파일에서 가져옴
                 self.assignments = build_area_assignments(self.states)
@@ -442,8 +501,8 @@ class Api(BuildingApi):
                 self.parent_pixel_counts = {}
 
                 height, width = self.provinces_arr.shape[:2]
-                lake_rgbs = [list(p.rgb) for p in self.provinces if p.type == "lake"]
-                sea_rgbs = [list(p.rgb) for p in self.provinces if p.type == "sea"]
+                lake_rgbs = [list(rgb) for rgb in self._lake_rgbs]
+                sea_rgbs = [list(rgb) for rgb in self._sea_rgbs]
 
                 terrain_palette_entries = []
                 if terrain_editable and self.terrain_palette is not None:
@@ -650,40 +709,107 @@ class Api(BuildingApi):
 
         arr = self.provinces_arr
         height, width = arr.shape[:2]
-        new_color = np.array(rgb, dtype=np.uint8)
-        new_rgb_t = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        nr, ng, nb = int(rgb[0]), int(rgb[1]), int(rgb[2])
+        new_color = np.array((nr, ng, nb), dtype=np.uint8)
+        new_rgb_t = (nr, ng, nb)
 
-        protected: set[tuple[int, int, int]] = set()
-        if respect_lakes:
-            protected.update(p.rgb for p in self.provinces if p.type == "lake")
-        if respect_sea:
-            protected.update(p.rgb for p in self.provinces if p.type == "sea")
+        protected = self._protected_rgbs(respect_lakes, respect_sea)
+
+        if (
+            isinstance(pixels, list)
+            and len(pixels) >= 64
+            and not track_parents
+            and not protected
+        ):
+            pts = np.asarray(pixels, dtype=np.int64)
+            if pts.ndim == 2 and pts.shape[1] >= 2:
+                xs = pts[:, 0]
+                ys = pts[:, 1]
+                valid = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+                applied = int(np.count_nonzero(valid))
+                if applied:
+                    arr[ys[valid], xs[valid]] = new_color
+                if self.color_pool is not None:
+                    self.color_pool.add(new_rgb_t)
+                return {"ok": True, "applied": applied, "skipped": 0}
 
         applied = 0
         skipped = 0
+        has_prot = bool(protected)
+        old_len = len(old_pixel_rgbs) if old_pixel_rgbs is not None else 0
         for i, px in enumerate(pixels):
             x, y = int(px[0]), int(px[1])
             if x < 0 or y < 0 or x >= width or y >= height:
                 continue
-            current = tuple(int(c) for c in arr[y, x].tolist())
-            if current in protected:
-                skipped += 1
-                continue
-            # 부모 추적: 옛 색은 프론트가 보낸 값 우선, 없으면 백엔드 현재값 사용
-            if old_pixel_rgbs is not None and i < len(old_pixel_rgbs):
-                o = old_pixel_rgbs[i]
-                old_t = (int(o[0]), int(o[1]), int(o[2]))
+            if has_prot or (track_parents and i >= old_len):
+                p_cell = arr[y, x]
+                current = (int(p_cell[0]), int(p_cell[1]), int(p_cell[2]))
+                if has_prot and current in protected:
+                    skipped += 1
+                    continue
             else:
-                old_t = current
-            arr[y, x] = new_color
+                current = new_rgb_t
             if track_parents:
+                if old_pixel_rgbs is not None and i < old_len:
+                    o = old_pixel_rgbs[i]
+                    old_t = (int(o[0]), int(o[1]), int(o[2]))
+                else:
+                    old_t = current
                 self._record_parent_for_change(new_rgb_t, old_t)
+            arr[y, x] = new_color
             applied += 1
 
         if self.color_pool is not None:
             self.color_pool.add(new_rgb_t)
 
         return {"ok": True, "applied": applied, "skipped": skipped}
+
+    def apply_province_changes(self, changes: list[list[int]]) -> dict:
+        """Undo/Redo용 배치 RGB 복원 (`[[x, y, r, g, b], ...]`). 단일 IPC 호출로 반영."""
+        if self.provinces_arr is None:
+            return {"ok": False, "error": "맵이 로드되지 않았습니다."}
+        if not changes:
+            return {"ok": True, "applied": 0}
+
+        arr = self.provinces_arr
+        height, width = arr.shape[:2]
+        if len(changes) >= 32:
+            pts = np.asarray(changes, dtype=np.int64)
+            if pts.ndim == 2 and pts.shape[1] >= 5:
+                xs = pts[:, 0]
+                ys = pts[:, 1]
+                valid = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+                if not valid.any():
+                    return {"ok": True, "applied": 0}
+                v_xs = xs[valid]
+                v_ys = ys[valid]
+                v_rgbs = np.clip(pts[valid, 2:5], 0, 255).astype(np.uint8)
+                arr[v_ys, v_xs] = v_rgbs
+                if self.color_pool is not None:
+                    packed = (
+                        (v_rgbs[:, 0].astype(np.int32) << 16)
+                        | (v_rgbs[:, 1].astype(np.int32) << 8)
+                        | v_rgbs[:, 2].astype(np.int32)
+                    )
+                    for pk in np.unique(packed).tolist():
+                        if pk != 0:
+                            self.color_pool.add(
+                                ((pk >> 16) & 0xFF, (pk >> 8) & 0xFF, pk & 0xFF)
+                            )
+                return {"ok": True, "applied": int(v_xs.size)}
+
+        applied = 0
+        for item in changes:
+            if len(item) < 5:
+                continue
+            x, y = int(item[0]), int(item[1])
+            if 0 <= x < width and 0 <= y < height:
+                r, g, b = int(item[2]) & 0xFF, int(item[3]) & 0xFF, int(item[4]) & 0xFF
+                arr[y, x] = (r, g, b)
+                if self.color_pool is not None and (r or g or b):
+                    self.color_pool.add((r, g, b))
+                applied += 1
+        return {"ok": True, "applied": applied}
 
     # -------- terrain.bmp 편집 ----------
 
@@ -786,9 +912,7 @@ class Api(BuildingApi):
         if error:
             return {"ok": False, "error": error}
         assert self.heightmap_arr is not None
-        protected = protected_province_colors(
-            self.provinces, respect_lakes, respect_sea
-        )
+        protected = self._protected_rgbs(respect_lakes, respect_sea)
         try:
             applied = apply_heightmap_buffer_changes(
                 self.heightmap_arr,
@@ -837,9 +961,7 @@ class Api(BuildingApi):
         if self.provinces_arr is None:
             return {"ok": False, "error": "provinces.bmp가 로드되지 않았습니다."}
         assert self.heightmap_arr is not None
-        protected = protected_province_colors(
-            self.provinces, respect_lakes, respect_sea
-        )
+        protected = self._protected_rgbs(respect_lakes, respect_sea)
         try:
             if province_color_at(self.provinces_arr, x, y) in protected:
                 return {
@@ -1414,8 +1536,10 @@ class Api(BuildingApi):
         height, width = arr.shape[:2]
         if not (0 <= x < width and 0 <= y < height):
             return {"ok": False, "error": "범위 밖"}
-        rgb = tuple(int(c) for c in arr[y, x].tolist())
-        prov = next((p for p in self.provinces if p.rgb == rgb), None)
+        cell = arr[y, x]
+        rgb = (int(cell[0]), int(cell[1]), int(cell[2]))
+        self._ensure_province_index()
+        prov = self._province_by_rgb.get(rgb)
         return {
             "ok": True,
             "rgb": list(rgb),
@@ -1440,8 +1564,10 @@ class Api(BuildingApi):
         h, w = self.provinces_arr.shape[:2]
         if not (0 <= x < w and 0 <= y < h):
             return {"ok": False, "error": "범위 밖"}
-        rgb = tuple(int(c) for c in self.provinces_arr[y, x].tolist())
-        prov = next((p for p in self.provinces if p.rgb == rgb), None)
+        cell = self.provinces_arr[y, x]
+        rgb = (int(cell[0]), int(cell[1]), int(cell[2]))
+        self._ensure_province_index()
+        prov = self._province_by_rgb.get(rgb)
         return {
             "ok": True,
             "rgb": list(rgb),
@@ -1725,9 +1851,7 @@ class Api(BuildingApi):
         if target == new_color:
             return {"ok": True, "changedPixels": [], "applied": 0, "skipped": 0}
 
-        protected = protected_province_colors(
-            self.provinces, respect_lakes, respect_sea
-        )
+        protected = self._protected_rgbs(respect_lakes, respect_sea)
         if target in protected:
             return {
                 "ok": True, "changedPixels": [], "applied": 0, "skipped": 1,
@@ -1779,12 +1903,14 @@ class Api(BuildingApi):
         if not (0 <= x < w and 0 <= y < h):
             return {"ok": False, "error": "범위 밖 좌표"}
 
-        target = tuple(int(c) for c in arr[y, x].tolist())
+        cell = arr[y, x]
+        target = (int(cell[0]), int(cell[1]), int(cell[2]))
         if target == (0, 0, 0):
             return {"ok": False, "error": "(0,0,0) invalid 슬롯은 삭제 대상이 아닙니다."}
 
+        self._ensure_province_index()
         # 보호 토글: 호수/바다 프로빈스는 그 자체를 삭제 불가
-        target_prov = next((p for p in self.provinces if p.rgb == target), None)
+        target_prov = self._province_by_rgb.get(target)
         if target_prov is not None:
             if respect_lakes and target_prov.type == "lake":
                 return {
@@ -1802,13 +1928,10 @@ class Api(BuildingApi):
                 }
 
         # 흡수자 후보에서 제외할 protected RGB 집합
-        protected: set[tuple[int, int, int]] = set()
-        if respect_lakes:
-            protected.update(p.rgb for p in self.provinces if p.type == "lake")
-        if respect_sea:
-            protected.update(p.rgb for p in self.provinces if p.type == "sea")
+        protected = self._protected_rgbs(respect_lakes, respect_sea)
 
-        absorber = find_best_absorber_rgb(arr, target, protected)
+        target_flat_idx = _find_rgb_flat_indices(arr, target[0], target[1], target[2])
+        absorber = find_best_absorber_rgb(arr, target, protected, flat_idx=target_flat_idx)
         if absorber is None:
             return {
                 "ok": False,
@@ -1816,7 +1939,7 @@ class Api(BuildingApi):
                          "(보호된 색만 인접해 있거나 단독 영역일 수 있음)",
             }
 
-        changes = absorb_province(arr, target, absorber)
+        changes = absorb_province(arr, target, absorber, flat_idx=target_flat_idx)
         if not changes:
             return {"ok": False, "error": "변경된 픽셀이 없습니다."}
 
@@ -1825,7 +1948,7 @@ class Api(BuildingApi):
         bucket = self.parent_pixel_counts.setdefault(absorber, {})
         bucket[target] = bucket.get(target, 0) + len(changes)
 
-        absorber_prov = next((p for p in self.provinces if p.rgb == absorber), None)
+        absorber_prov = self._province_by_rgb.get(absorber)
 
         return {
             "ok": True,
@@ -1860,7 +1983,8 @@ class Api(BuildingApi):
             return {"ok": False, "error": "맵이 로드되지 않았습니다."}
 
         requested_ids = {int(province_id) for province_id in province_ids}
-        by_id = {province.id: province for province in self.provinces}
+        self._ensure_province_index()
+        by_id = self._province_by_id
         missing = sorted(requested_ids - set(by_id))
         if missing:
             return {
@@ -1905,12 +2029,14 @@ class Api(BuildingApi):
         if not (0 <= x < w and 0 <= y < h):
             return {"ok": False, "error": "범위 밖 좌표"}
 
-        target = tuple(int(c) for c in arr[y, x].tolist())
+        cell = arr[y, x]
+        target = (int(cell[0]), int(cell[1]), int(cell[2]))
         if target == (0, 0, 0):
             return {"ok": False, "error": "(0,0,0) invalid 슬롯은 분할 대상이 아닙니다."}
 
+        self._ensure_province_index()
         # 보호 토글: 호수/바다 RGB는 분할하지 않음
-        target_prov = next((p for p in self.provinces if p.rgb == target), None)
+        target_prov = self._province_by_rgb.get(target)
         if target_prov is not None:
             if respect_lakes and target_prov.type == "lake":
                 return {
@@ -2175,12 +2301,14 @@ class Api(BuildingApi):
                     fut.result()
 
             self.provinces = all_provs
+            self._invalidate_province_index()
+            self._ensure_province_index()
 
             # 3) 상태 파일 업데이트
             modified_state_files: list[str] = []
             modified_region_files: list[str] = []
 
-            province_by_rgb = {p.rgb: p for p in self.provinces}
+            province_by_rgb = self._province_by_rgb
 
             # === 부모 기반 상속 ===
             # 새 프로빈스마다 (가장 많이 잡아먹은 옛 RGB) → 그 부모 프로빈스 → state/region 상속
@@ -2700,9 +2828,10 @@ class Api(BuildingApi):
         if self.provinces is None:
             return {"ok": False, "error": "맵이 로드되지 않았습니다."}
         try:
-            for p in self.provinces:
-                if p.id == int(province_id):
-                    return {"ok": True, "rgb": [p.r, p.g, p.b]}
+            self._ensure_province_index()
+            p = self._province_by_id.get(int(province_id))
+            if p is not None:
+                return {"ok": True, "rgb": [p.r, p.g, p.b]}
             return {"ok": False, "error": f"ID {province_id} 없음"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

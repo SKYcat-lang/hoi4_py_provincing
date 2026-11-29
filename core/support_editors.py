@@ -17,6 +17,26 @@ def apply_terrain_stroke(
     index = int(terrain_index)
     if not 0 <= index <= 255:
         raise ValueError("지형 팔레트 인덱스가 범위를 벗어났습니다.")
+    if isinstance(pixels, list) and len(pixels) >= 32:
+        try:
+            pts = np.asarray(pixels, dtype=np.int64)
+            if pts.ndim == 2 and pts.shape[1] >= 2:
+                xs = pts[:, 0]
+                ys = pts[:, 1]
+                valid = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+                if not valid.any():
+                    return 0
+                xs = xs[valid]
+                ys = ys[valid]
+                # Preserve exact sequential application count for duplicate coordinates
+                _, first_pos = np.unique(ys * width + xs, return_index=True)
+                ux = xs[first_pos]
+                uy = ys[first_pos]
+                applied = int(np.count_nonzero(terrain[uy, ux] != index))
+                terrain[uy, ux] = index
+                return applied
+        except (TypeError, ValueError):
+            pass
     applied = 0
     for pixel in pixels:
         values = list(pixel)
@@ -35,6 +55,30 @@ def apply_terrain_changes(
     terrain: np.ndarray, changes: Iterable[Iterable[int]]
 ) -> int:
     height, width = terrain.shape
+    if isinstance(changes, list) and len(changes) >= 32:
+        try:
+            arr = np.asarray(changes, dtype=np.int64)
+            if arr.ndim == 2 and arr.shape[1] >= 3:
+                xs = arr[:, 0]
+                ys = arr[:, 1]
+                vals = arr[:, 2]
+                valid = (
+                    (xs >= 0) & (xs < width)
+                    & (ys >= 0) & (ys < height)
+                    & (vals >= 0) & (vals <= 255)
+                )
+                if not valid.any():
+                    return 0
+                xs = xs[valid]
+                ys = ys[valid]
+                vals = vals[valid].astype(np.uint8)
+                flat = ys * width + xs
+                if np.unique(flat).size == flat.size:
+                    applied = int(np.count_nonzero(terrain[ys, xs] != vals))
+                    terrain[ys, xs] = vals
+                    return applied
+        except (TypeError, ValueError):
+            pass
     applied = 0
     for change in changes:
         values = list(change)
@@ -293,6 +337,44 @@ def apply_heightmap_changes(
     use_protection = bool(protected_colors) and provinces is not None
     if use_protection and provinces.shape[:2] != heightmap.shape:
         raise ValueError("heightmap.bmp와 provinces.bmp의 크기가 일치하지 않습니다.")
+    if isinstance(changes, list) and len(changes) >= 32:
+        try:
+            arr = np.asarray(changes, dtype=np.int64)
+            if arr.ndim == 2 and arr.shape[1] >= 3:
+                xs = arr[:, 0]
+                ys = arr[:, 1]
+                vals = np.clip(arr[:, 2], 0, 255).astype(np.uint8)
+                valid = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+                if not valid.any():
+                    return 0
+                xs = xs[valid]
+                ys = ys[valid]
+                vals = vals[valid]
+                if use_protection and protected_colors and provinces is not None:
+                    px_rgb = provinces[ys, xs, :3]
+                    px_packed = (
+                        (px_rgb[:, 0].astype(np.int32) << 16)
+                        | (px_rgb[:, 1].astype(np.int32) << 8)
+                        | px_rgb[:, 2].astype(np.int32)
+                    )
+                    prot_packed = np.fromiter(
+                        ((r << 16) | (g << 8) | b for r, g, b in protected_colors),
+                        dtype=np.int32,
+                        count=len(protected_colors),
+                    )
+                    keep = ~np.isin(px_packed, prot_packed)
+                    xs = xs[keep]
+                    ys = ys[keep]
+                    vals = vals[keep]
+                if xs.size == 0:
+                    return 0
+                flat = ys * width + xs
+                if np.unique(flat).size == flat.size:
+                    applied = int(np.count_nonzero(heightmap[ys, xs] != vals))
+                    heightmap[ys, xs] = vals
+                    return applied
+        except (TypeError, ValueError):
+            pass
     applied = 0
     for change in changes:
         values = list(change)
@@ -509,6 +591,30 @@ def apply_river_changes(
     """Apply editable river indices while retaining comment/background pixels."""
     height, width = rivers.shape
     allowed = set(range(12)) | {254, 255}
+    if isinstance(changes, list) and len(changes) >= 32:
+        try:
+            arr = np.asarray(changes, dtype=np.int64)
+            if arr.ndim == 2 and arr.shape[1] >= 3:
+                xs = arr[:, 0]
+                ys = arr[:, 1]
+                vals = arr[:, 2]
+                valid = (
+                    (xs >= 0) & (xs < width)
+                    & (ys >= 0) & (ys < height)
+                    & (((vals >= 0) & (vals <= 11)) | (vals == 254) | (vals == 255))
+                )
+                if not valid.any():
+                    return 0
+                xs = xs[valid]
+                ys = ys[valid]
+                vals_u8 = vals[valid].astype(np.uint8)
+                flat = ys * width + xs
+                if np.unique(flat).size == flat.size:
+                    applied = int(np.count_nonzero(rivers[ys, xs] != vals_u8))
+                    rivers[ys, xs] = vals_u8
+                    return applied
+        except (TypeError, ValueError):
+            pass
     applied = 0
     for change in changes:
         values = list(change)

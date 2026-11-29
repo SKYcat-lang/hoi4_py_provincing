@@ -71,8 +71,58 @@ def find_xcrossings_near(
     if arr.ndim != 3 or arr.shape[2] != 3:
         return []
     h, w = arr.shape[:2]
-    if h < 2 or w < 2:
+    if h < 2 or w < 2 or not pixels:
         return []
+
+    if isinstance(pixels, list) and len(pixels) >= 16:
+        pts = np.asarray(pixels, dtype=np.int32)
+        if pts.ndim == 2 and pts.shape[1] >= 2:
+            px = pts[:, 0]
+            py = pts[:, 1]
+            cx = np.concatenate((px - 1, px - 1, px, px))
+            cy = np.concatenate((py - 1, py, py - 1, py))
+            valid = (cx >= 0) & (cx < w - 1) & (cy >= 0) & (cy < h - 1)
+            cx = cx[valid]
+            cy = cy[valid]
+            if cx.size == 0:
+                return []
+            flat_cand = np.unique(cy * w + cx)
+            ys = flat_cand // w
+            xs = flat_cand % w
+
+            p00 = (
+                (arr[ys, xs, 0].astype(np.int32) << 16)
+                | (arr[ys, xs, 1].astype(np.int32) << 8)
+                | arr[ys, xs, 2].astype(np.int32)
+            )
+            p10 = (
+                (arr[ys, xs + 1, 0].astype(np.int32) << 16)
+                | (arr[ys, xs + 1, 1].astype(np.int32) << 8)
+                | arr[ys, xs + 1, 2].astype(np.int32)
+            )
+            p01 = (
+                (arr[ys + 1, xs, 0].astype(np.int32) << 16)
+                | (arr[ys + 1, xs, 1].astype(np.int32) << 8)
+                | arr[ys + 1, xs, 2].astype(np.int32)
+            )
+            p11 = (
+                (arr[ys + 1, xs + 1, 0].astype(np.int32) << 16)
+                | (arr[ys + 1, xs + 1, 1].astype(np.int32) << 8)
+                | arr[ys + 1, xs + 1, 2].astype(np.int32)
+            )
+            keep = (
+                (p00 != p10)
+                & (p00 != p01)
+                & (p00 != p11)
+                & (p10 != p01)
+                & (p10 != p11)
+                & (p01 != p11)
+            )
+            if not keep.any():
+                return []
+            res = list(zip(xs[keep].tolist(), ys[keep].tolist()))
+            res.sort()
+            return res
 
     # 후보 좌상단 좌표 모집 (set으로 dedup)
     candidates: set[tuple[int, int]] = set()
