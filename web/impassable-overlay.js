@@ -1,16 +1,20 @@
 'use strict';
 
-function buildImpassablePixels({ width, height, pixelBuf, rgbToProvinceId,
-  assignments, stateById, seaRgbSet, lakeRgbSet }) {
-  const pixels = new Uint8ClampedArray(width * height * 4);
-  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-  const blockedBits = new Uint8Array(1 << 21);
-  let hasBlocked = false;
+function collectImpassableRgbs({ rgbToProvinceId, assignments, stateById, seaRgbSet, lakeRgbSet }) {
+  const impassableStates = new Set();
+  if (stateById) {
+    for (const [sid, st] of stateById) {
+      if (st?.impassable) impassableStates.add(sid);
+    }
+  }
+  if (impassableStates.size === 0) return new Uint32Array(0);
 
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const keys = [];
   for (const [rgb, provinceId] of rgbToProvinceId) {
     if (provinceId <= 0 || rgb === '0,0,0' || seaRgbSet.has(rgb) || lakeRgbSet.has(rgb)) continue;
     const sid = assignments.get(provinceId);
-    if (sid === undefined || !stateById.get(sid)?.impassable) continue;
+    if (sid === undefined || !impassableStates.has(sid)) continue;
     const c1 = rgb.indexOf(',');
     const c2 = rgb.indexOf(',', c1 + 1);
     if (c1 < 0 || c2 < 0) continue;
@@ -18,12 +22,29 @@ function buildImpassablePixels({ width, height, pixelBuf, rgbToProvinceId,
     const green = Number(rgb.slice(c1 + 1, c2)) & 0xff;
     const blue = Number(rgb.slice(c2 + 1)) & 0xff;
     const key = isLE ? ((blue << 16) | (green << 8) | red) : ((red << 16) | (green << 8) | blue);
-    blockedBits[key >>> 3] |= 1 << (key & 7);
-    hasBlocked = true;
+    keys.push(key >>> 0);
+  }
+  return Uint32Array.from(keys);
+}
+
+function buildImpassableData(map) {
+  const { width, height, pixelBuf } = map;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const blockedKeys = map.blockedRgbs instanceof Uint32Array
+    ? map.blockedRgbs
+    : collectImpassableRgbs(map);
+  if (blockedKeys.length === 0) {
+    return { fillPixels: pixels, bounds: null };
   }
 
-  if (!hasBlocked) return pixels;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const blockedBits = new Uint8Array(1 << 21);
+  for (let i = 0; i < blockedKeys.length; i++) {
+    const key = blockedKeys[i];
+    blockedBits[key >>> 3] |= 1 << (key & 7);
+  }
 
+  let minX = width, minY = height, maxX = -1, maxY = -1;
   const total = width * height;
   if (isLE && pixelBuf.byteOffset % 4 === 0 && pixels.byteOffset % 4 === 0) {
     const src32 = new Uint32Array(pixelBuf.buffer, pixelBuf.byteOffset, total);
@@ -33,16 +54,24 @@ function buildImpassablePixels({ width, height, pixelBuf, rgbToProvinceId,
     for (let y = 0; y < height; y++) {
       const rowBase = y * width;
       let stripe = y % 12;
+      let rowHit = false;
       for (let x = 0; x < width; x++) {
         if (stripe < 4) {
           const idx = rowBase + x;
           const key = src32[idx] & 0x00ffffff;
           if (blockedBits[key >>> 3] & (1 << (key & 7))) {
             dst32[idx] = stripe < 2 ? dark32 : light32;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            rowHit = true;
           }
         }
         stripe++;
         if (stripe === 12) stripe = 0;
+      }
+      if (rowHit) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
       }
     }
   } else {
@@ -58,10 +87,31 @@ function buildImpassablePixels({ width, height, pixelBuf, rgbToProvinceId,
         const shade = stripe < 2 ? 30 : 255;
         pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = shade;
         pixels[offset + 3] = stripe < 2 ? 190 : 160;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
       }
     }
   }
-  return pixels;
+  const bounds = maxX >= minX
+    ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+    : null;
+  return { fillPixels: pixels, bounds };
+}
+
+function buildImpassablePixels(map) {
+  return buildImpassableData(map).fillPixels;
+}
+
+function mergeOverlayRects(a, b) {
+  if (!a) return b ? { x: b.x, y: b.y, w: b.w, h: b.h } : null;
+  if (!b) return { x: a.x, y: a.y, w: a.w, h: a.h };
+  const x0 = Math.min(a.x, b.x);
+  const y0 = Math.min(a.y, b.y);
+  const x1 = Math.max(a.x + a.w, b.x + b.w);
+  const y1 = Math.max(a.y + a.h, b.y + b.h);
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
 class ImpassableOverlay {
@@ -74,12 +124,15 @@ class ImpassableOverlay {
     this.worker = null;
     this.imageData = null;
     this.pendingPatchBounds = null;
+    this.drawnBounds = null;
+    this.emptyResult = false;
   }
 
   invalidate() {
     this.revision++;
     this.imageData = null;
     this.pendingPatchBounds = null;
+    this.emptyResult = false;
   }
 
   _mergePendingBounds(bounds) {
@@ -180,6 +233,9 @@ class ImpassableOverlay {
       this._mergePendingBounds(bounds);
       return;
     }
+    if (this.emptyResult && this.readyRevision === this.revision) {
+      return;
+    }
     if (this.readyRevision !== this.revision || !this.imageData || !this.imageData.data) {
       this.invalidate();
       return;
@@ -189,6 +245,7 @@ class ImpassableOverlay {
       this.canvas.getContext('2d').putImageData(
         this.imageData, 0, 0, changed.x, changed.y, changed.w, changed.h,
       );
+      this.drawnBounds = mergeOverlayRects(this.drawnBounds, changed);
     }
   }
 
@@ -203,6 +260,22 @@ class ImpassableOverlay {
     }
     if (this.pending) return;
     try {
+      const blockedRgbs = collectImpassableRgbs(map);
+      if (blockedRgbs.length === 0) {
+        if (this.drawnBounds) {
+          const ctx = this.canvas.getContext('2d');
+          if (ctx?.clearRect) {
+            ctx.clearRect(this.drawnBounds.x, this.drawnBounds.y, this.drawnBounds.w, this.drawnBounds.h);
+          }
+          this.drawnBounds = null;
+        }
+        this.imageData = null;
+        this.emptyResult = true;
+        this.readyRevision = this.revision;
+        this.canvas.style.transform = `translate(${map.panX}px, ${map.panY}px) scale(${map.zoom})`;
+        this.canvas.style.display = 'block';
+        return;
+      }
       if (!this.worker) {
         this.worker = new Worker('map-overlay-worker.js');
         this.worker.onmessage = ({ data }) => {
@@ -211,15 +284,44 @@ class ImpassableOverlay {
           if (data.error) { this.fail(data.error); return; }
           try {
             const current = this.getMapState();
-            if (this.canvas.width !== current.width) this.canvas.width = current.width;
-            if (this.canvas.height !== current.height) this.canvas.height = current.height;
+            let resized = false;
+            if (this.canvas.width !== current.width) {
+              this.canvas.width = current.width;
+              resized = true;
+            }
+            if (this.canvas.height !== current.height) {
+              this.canvas.height = current.height;
+              resized = true;
+            }
             this.imageData = new ImageData(data.fillPixels, current.width, current.height);
+            let uploadRect = data.bounds;
             if (this.pendingPatchBounds) {
               const pendingBounds = this.pendingPatchBounds;
               this.pendingPatchBounds = null;
-              this._applyPatchToImageData(pendingBounds, current);
+              const patchRect = this._applyPatchToImageData(pendingBounds, current);
+              if (uploadRect !== undefined) {
+                uploadRect = mergeOverlayRects(uploadRect, patchRect);
+              }
             }
-            this.canvas.getContext('2d').putImageData(this.imageData, 0, 0);
+            const ctx = this.canvas.getContext('2d');
+            if (uploadRect === undefined) {
+              ctx.putImageData(this.imageData, 0, 0);
+              this.drawnBounds = { x: 0, y: 0, w: current.width, h: current.height };
+            } else {
+              if (!resized && this.drawnBounds && ctx?.clearRect) {
+                ctx.clearRect(this.drawnBounds.x, this.drawnBounds.y, this.drawnBounds.w, this.drawnBounds.h);
+              }
+              if (uploadRect) {
+                ctx.putImageData(
+                  this.imageData, 0, 0,
+                  uploadRect.x, uploadRect.y, uploadRect.w, uploadRect.h,
+                );
+                this.drawnBounds = uploadRect;
+              } else {
+                this.drawnBounds = null;
+              }
+            }
+            this.emptyResult = false;
             this.readyRevision = data.revision;
             this.schedule();
           } catch (error) { this.fail(error.message); }
@@ -228,9 +330,7 @@ class ImpassableOverlay {
       }
       this.pending = true;
       this.worker.postMessage({ kind: 'impassable', revision: this.revision, map: {
-        width: map.width, height: map.height, pixelBuf: map.pixelBuf,
-        rgbToProvinceId: map.rgbToProvinceId, assignments: map.assignments,
-        stateById: map.stateById, seaRgbSet: map.seaRgbSet, lakeRgbSet: map.lakeRgbSet,
+        width: map.width, height: map.height, pixelBuf: map.pixelBuf, blockedRgbs,
       } }); // Keep the editable source buffer attached to the main thread.
     } catch (error) { this.fail(error.message); }
   }

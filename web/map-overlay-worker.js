@@ -6,7 +6,7 @@ self.onmessage = ({ data: request }) => {
     const data = request.kind === 'country'
       ? buildCountryOverlayData(request.map, request)
       : request.kind === 'impassable'
-      ? { fillPixels: buildImpassablePixels(request.map) }
+      ? buildImpassableData(request.map)
       : { fillPixels: buildProvinceIdPixels(request.map) };
     const transfers = [];
     if (data.fillPixels) transfers.push(data.fillPixels.buffer);
