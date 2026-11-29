@@ -155,10 +155,16 @@ class BuildingEditor {
       if (stateId === undefined) {
         this.message(`프로빈스 ${province}에는 아직 주가 지정되지 않았습니다.`); return;
       }
-      selection = [...state.assignments].filter(([id, owner]) => {
-        const color = state.provinceRgbById.get(id)?.join(',');
-        return owner === stateId && color && !state.seaRgbSet.has(color) && !state.lakeRgbSet.has(color);
-      }).map(([id]) => id);
+      selection = [];
+      for (const [id, owner] of state.assignments) {
+        if (owner !== stateId) continue;
+        const rgb = state.provinceRgbById.get(id);
+        if (!rgb) continue;
+        const color = `${rgb[0]},${rgb[1]},${rgb[2]}`;
+        if (!state.seaRgbSet.has(color) && !state.lakeRgbSet.has(color)) {
+          selection.push(id);
+        }
+      }
     }
     const remove = additive && selection.every(id => this.provinces.has(id));
     if (!additive) this.provinces.clear();

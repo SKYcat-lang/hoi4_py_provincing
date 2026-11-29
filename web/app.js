@@ -792,6 +792,7 @@ function releaseSupplySelectionSurface() {
   state.supplySelectionImageData = null;
   state.supplySelectionPixelBuf = null;
   state.supplySelectionKey = '';
+  prevSupplySelectionBounds = null;
 }
 
 function applyLayerVisibility(layerCanvas, enabled, opacityPercent) {
@@ -863,8 +864,11 @@ function refreshSupportEditorLayers() {
   }
   if (supplySelectionCanvas) {
     if (inSupply) {
-      ensureSupplySelectionSurface();
       supplySelectionCanvas.style.opacity = '1';
+      if (state.supplyRailDraft.length > 0) {
+        ensureSupplySelectionSurface();
+        renderSupplyProvinceSelection();
+      }
     } else {
       supplySelectionCanvas.style.opacity = '0';
       releaseSupplySelectionSurface();
@@ -920,52 +924,228 @@ function supplyPointForProvince(provinceId) {
     state.supplyTemporaryPoints.get(provinceId) || null;
 }
 
-async function ensureSupplyCentroids() {
+let supplyRoutesLayer = null;
+let supplyDraftLayer = null;
+let supplyHubsLayer = null;
+let supplyWarningsLayer = null;
+let supplyHubCircles = [];
+let supplyWarningZoomItems = [];
+let prevSupplySelectedIndex = null;
+let prevSupplySelectionBounds = null;
+let supplyRoutesRendered = false;
+let supplyCentroidsPromise = null;
+
+function resetSupplySvgCache() {
+  if (supplySvg) {
+    supplySvg.replaceChildren();
+    supplySvg._shiftedLines = [];
+    supplySvg._routeGroups = new Map();
+  }
+  supplyRoutesLayer = null;
+  supplyDraftLayer = null;
+  supplyHubsLayer = null;
+  supplyWarningsLayer = null;
+  supplyHubCircles = [];
+  supplyWarningZoomItems = [];
+  prevSupplySelectedIndex = null;
+  prevSupplySelectionBounds = null;
+  supplyRoutesRendered = false;
+}
+
+function invalidateSupplyCentroids() {
+  state.supplyCentroids = null;
+  supplyCentroidsPromise = null;
+  supplyRoutesRendered = false;
+  if (window.AdjMode?.invalidateCentroids) window.AdjMode.invalidateCentroids();
+}
+
+function ensureSupplySvgLayers() {
+  if (!supplySvg) return false;
+  if (supplyRoutesLayer && supplyRoutesLayer.parentNode === supplySvg) {
+    return true;
+  }
+  const ns = 'http://www.w3.org/2000/svg';
+  supplySvg.setAttribute('width', String(state.width));
+  supplySvg.setAttribute('height', String(state.height));
+  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
+  supplySvg.replaceChildren();
+  supplyRoutesLayer = document.createElementNS(ns, 'g');
+  supplyRoutesLayer.id = 'supply-routes-layer';
+  supplyDraftLayer = document.createElementNS(ns, 'g');
+  supplyDraftLayer.id = 'supply-draft-layer';
+  supplyHubsLayer = document.createElementNS(ns, 'g');
+  supplyHubsLayer.id = 'supply-hubs-layer';
+  supplyWarningsLayer = document.createElementNS(ns, 'g');
+  supplyWarningsLayer.id = 'supply-warnings-layer';
+  supplySvg.append(
+    supplyRoutesLayer,
+    supplyDraftLayer,
+    supplyHubsLayer,
+    supplyWarningsLayer,
+  );
+  supplyHubCircles = [];
+  supplyWarningZoomItems = [];
+  prevSupplySelectedIndex = null;
+  supplyRoutesRendered = false;
+  return true;
+}
+
+async function ensureSupplyCentroids(renderWhenDone = true) {
   if (state.supplyCentroids) return state.supplyCentroids;
+  if (supplyCentroidsPromise) return supplyCentroidsPromise;
   const readout = $('#supply-edit-readout');
   if (readout) readout.textContent = '기존 보급망 위치 계산 중…';
-  try {
-    const result = await window.pywebview.api.get_province_centroids();
-    state.supplyCentroids = result && result.ok ? (result.centroids || {}) : {};
-  } catch (error) {
-    console.error('supply centroid load failed', error);
-    state.supplyCentroids = {};
+  supplyCentroidsPromise = (async () => {
+    try {
+      const result = await window.pywebview.api.get_province_centroids();
+      state.supplyCentroids = result && result.ok ? (result.centroids || {}) : {};
+    } catch (error) {
+      console.error('supply centroid load failed', error);
+      state.supplyCentroids = {};
+    } finally {
+      supplyCentroidsPromise = null;
+    }
+    if (renderWhenDone && state.mode === 'supply') {
+      renderSupplyOverlay();
+    }
+    if (readout && state.mode === 'supply' && state.supplyRailDraft.length === 0) {
+      readout.textContent = '좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1';
+    }
+    return state.supplyCentroids;
+  })();
+  return supplyCentroidsPromise;
+}
+
+async function enterSupplyMode() {
+  refreshSupplyRailList();
+  const needCentroids = !state.supplyCentroids;
+  const needWarnings = !state.supplyWarningsLoaded;
+  if (!needCentroids && !needWarnings) {
+    if (!supplyRoutesRendered) renderSupplyOverlay();
+    else {
+      renderSupplyDraftAndSelectionOnly();
+      if (state.supplyRenderedZoom !== state.zoom) {
+        applySupplyZoomUpdates(Math.max(state.zoom, 0.05));
+      }
+    }
+    return;
   }
-  renderSupplyOverlay();
-  if (readout && state.mode === 'supply' && state.supplyRailDraft.length === 0) {
-    readout.textContent = '좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1';
+  const tasks = [];
+  if (needCentroids) tasks.push(ensureSupplyCentroids(false));
+  if (needWarnings) tasks.push(refreshSupplyWarnings(false));
+  else if (!supplyRoutesRendered && state.supplyCentroids) renderSupplyOverlay();
+  await Promise.all(tasks);
+  if (state.mode === 'supply') {
+    renderSupplyOverlay();
   }
-  return state.supplyCentroids;
 }
 
 function renderSupplyProvinceSelection() {
-  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf || !state.pixelBuf) return;
+  if (!state.pixelBuf || state.mode !== 'supply') return;
   const selectionKey = state.supplyRailDraft.join(',');
   if (selectionKey === state.supplySelectionKey) return;
-  const selectedColors = new Set();
-  for (const provinceId of state.supplyRailDraft) {
-    const rgb = state.provinceRgbById.get(provinceId);
-    if (rgb) selectedColors.add((rgb[0] << 16) | (rgb[1] << 8) | rgb[2]);
+  if (state.supplyRailDraft.length === 0 && !state.supplySelectionImageData) {
+    state.supplySelectionKey = '';
+    return;
   }
+  ensureSupplySelectionSurface();
+  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf) return;
+
+  const w = state.width;
+  const h = state.height;
   const output = state.supplySelectionPixelBuf;
-  const source = state.pixelBuf;
-  for (let offset = 0; offset < source.length; offset += 4) {
-    const packed = (source[offset] << 16) | (source[offset + 1] << 8) | source[offset + 2];
-    if (selectedColors.has(packed)) {
-      output[offset] = 255;
-      output[offset + 1] = 199;
-      output[offset + 2] = 42;
-      output[offset + 3] = 150;
+  const dst32 = output.byteOffset % 4 === 0
+    ? new Uint32Array(output.buffer, output.byteOffset, w * h)
+    : null;
+  const highlight32 = packRgba32(255, 199, 42, 150);
+
+  let dirtyBounds = prevSupplySelectionBounds
+    ? { ...prevSupplySelectionBounds }
+    : null;
+
+  if (prevSupplySelectionBounds) {
+    const px0 = Math.max(0, prevSupplySelectionBounds.minX);
+    const py0 = Math.max(0, prevSupplySelectionBounds.minY);
+    const px1 = Math.min(w - 1, prevSupplySelectionBounds.maxX);
+    const py1 = Math.min(h - 1, prevSupplySelectionBounds.maxY);
+    if (dst32) {
+      for (let y = py0; y <= py1; y++) {
+        dst32.fill(0, y * w + px0, y * w + px1 + 1);
+      }
     } else {
-      output[offset + 3] = 0;
+      for (let y = py0; y <= py1; y++) {
+        for (let x = px0; x <= px1; x++) output[(y * w + x) * 4 + 3] = 0;
+      }
+    }
+    prevSupplySelectionBounds = null;
+  }
+
+  let curBounds = null;
+  if (state.supplyRailDraft.length > 0) {
+    const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+    const boundsData = ensureProvincePixelBounds();
+    const selectedFlags = new Uint8Array(maxPid + 1);
+    let uMinX = w, uMinY = h, uMaxX = -1, uMaxY = -1;
+    for (const provinceId of state.supplyRailDraft) {
+      if (provinceId > 0 && provinceId <= maxPid) {
+        selectedFlags[provinceId] = 1;
+        const bOff = provinceId * 4;
+        const pMaxX = boundsData[bOff + 2];
+        if (pMaxX >= 0) {
+          if (boundsData[bOff] < uMinX) uMinX = boundsData[bOff];
+          if (boundsData[bOff + 1] < uMinY) uMinY = boundsData[bOff + 1];
+          if (pMaxX > uMaxX) uMaxX = pMaxX;
+          if (boundsData[bOff + 3] > uMaxY) uMaxY = boundsData[bOff + 3];
+        }
+      }
+    }
+    if (uMaxX >= uMinX && uMaxY >= uMinY) {
+      curBounds = { minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY };
+      prevSupplySelectionBounds = curBounds;
+      dirtyBounds = mergeBoundsInto(dirtyBounds, curBounds);
+      if (dst32) {
+        for (let y = uMinY; y <= uMaxY; y++) {
+          const rowBase = y * w;
+          for (let x = uMinX; x <= uMaxX; x++) {
+            const idx = rowBase + x;
+            if (selectedFlags[pids[idx]]) dst32[idx] = highlight32;
+          }
+        }
+      } else {
+        for (let y = uMinY; y <= uMaxY; y++) {
+          const rowBase = y * w;
+          for (let x = uMinX; x <= uMaxX; x++) {
+            const idx = rowBase + x;
+            if (!selectedFlags[pids[idx]]) continue;
+            const off = idx * 4;
+            output[off] = 255;
+            output[off + 1] = 199;
+            output[off + 2] = 42;
+            output[off + 3] = 150;
+          }
+        }
+      }
     }
   }
-  supplySelectionCtx.putImageData(state.supplySelectionImageData, 0, 0);
+
+  if (dirtyBounds) {
+    const dx0 = Math.max(0, dirtyBounds.minX);
+    const dy0 = Math.max(0, dirtyBounds.minY);
+    const dw = Math.min(w - 1, dirtyBounds.maxX) - dx0 + 1;
+    const dh = Math.min(h - 1, dirtyBounds.maxY) - dy0 + 1;
+    if (dw > 0 && dh > 0) {
+      supplySelectionCtx.putImageData(
+        state.supplySelectionImageData, 0, 0, dx0, dy0, dw, dh,
+      );
+    }
+  }
   state.supplySelectionKey = selectionKey;
 }
 
 function paintSupplySelectionSeeds(seeds) {
-  if (!seeds.length || !state.supplySelectionImageData || !state.pixelBuf) return;
+  if (!seeds.length || !state.pixelBuf) return;
+  ensureSupplySelectionSurface();
+  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf) return;
   const source = state.pixelBuf;
   const output = state.supplySelectionPixelBuf;
   let minX = state.width, minY = state.height, maxX = -1, maxY = -1;
@@ -984,13 +1164,15 @@ function paintSupplySelectionSeeds(seeds) {
           source[offset] !== targetR || source[offset + 1] !== targetG ||
           source[offset + 2] !== targetB) continue;
       const x = pixel % state.width;
-      const y = Math.floor(pixel / state.width);
+      const y = (pixel / state.width) | 0;
       output[offset] = 255;
       output[offset + 1] = 199;
       output[offset + 2] = 42;
       output[offset + 3] = 150;
-      minX = Math.min(minX, x); minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
       if (x > 0) stack.push(pixel - 1);
       if (x + 1 < state.width) stack.push(pixel + 1);
       if (y > 0) stack.push(pixel - state.width);
@@ -998,6 +1180,10 @@ function paintSupplySelectionSeeds(seeds) {
     }
   }
   if (maxX >= minX && maxY >= minY) {
+    prevSupplySelectionBounds = mergeBoundsInto(
+      prevSupplySelectionBounds,
+      { minX, minY, maxX, maxY },
+    );
     supplySelectionCtx.putImageData(
       state.supplySelectionImageData, 0, 0,
       minX, minY, maxX - minX + 1, maxY - minY + 1,
@@ -1006,16 +1192,13 @@ function paintSupplySelectionSeeds(seeds) {
   state.supplySelectionKey = state.supplyRailDraft.join(',');
 }
 
-function refreshSupplyRailList() {
+function syncSupplyRailSelectState() {
   const select = $('#supply-rail-list');
   if (!select) return;
-  select.innerHTML = '<option value="">철도 선택…</option>' + state.railways.map((railway, index) =>
-    `<option value="${index}">철도 ${index + 1} · Lv.${railway.level} · ${railway.provinces.length}개</option>`
-  ).join('');
   if (state.railways.length === 0) {
-    select.innerHTML = '<option value="">철도 없음</option>';
     select.disabled = true;
     $('#btn-supply-rail-delete').disabled = true;
+    select.value = '';
   } else {
     select.disabled = false;
     $('#btn-supply-rail-delete').disabled = state.supplyEditingRailIndex === null;
@@ -1026,29 +1209,109 @@ function refreshSupplyRailList() {
   }
 }
 
-function renderSupplyOverlay() {
-  if (!supplySvg) return;
-  supplySvg.setAttribute('width', String(state.width));
-  supplySvg.setAttribute('height', String(state.height));
-  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
-  supplySvg.replaceChildren();
-  const ns = 'http://www.w3.org/2000/svg';
-  refreshSupplyRailList();
-  const selectedIndex = state.supplyEditingRailIndex;
-  renderRailwayDisplay(supplySvg, state.railways, supplyPointForProvince,
-    Math.max(state.zoom, 0.05), selectedIndex, handleSupplyRailPointer);
-  state.supplyRenderedZoom = state.zoom;
+function refreshSupplyRailList() {
+  const select = $('#supply-rail-list');
+  if (!select) return;
+  if (state.railways.length === 0) {
+    select.innerHTML = '<option value="">철도 없음</option>';
+    syncSupplyRailSelectState();
+    return;
+  }
+  const parts = new Array(state.railways.length + 1);
+  parts[0] = '<option value="">철도 선택…</option>';
+  for (let i = 0; i < state.railways.length; i++) {
+    const railway = state.railways[i];
+    parts[i + 1] = `<option value="${i}">철도 ${i + 1} · Lv.${railway.level} · ${railway.provinces.length}개</option>`;
+  }
+  select.innerHTML = parts.join('');
+  syncSupplyRailSelectState();
+}
+
+function renderSupplyDraftLayer() {
+  if (!ensureSupplySvgLayers()) return;
+  supplyDraftLayer.replaceChildren();
   if (state.supplyRailDraft.length > 0) {
+    const ns = 'http://www.w3.org/2000/svg';
     const points = state.supplyRailDraft
       .map(supplyPointForProvince)
       .filter(Boolean);
     if (points.length > 0) {
       const draft = document.createElementNS(ns, 'polyline');
-      draft.setAttribute('points', points.map(point => point.join(',')).join(' '));
+      draft.setAttribute('points', points.map(point => `${point[0]},${point[1]}`).join(' '));
       draft.setAttribute('class', 'supply-rail supply-rail-draft');
-      supplySvg.appendChild(draft);
+      supplyDraftLayer.appendChild(draft);
     }
   }
+}
+
+function syncSupplyRouteSelectionHighlight() {
+  const nextIndex = state.supplyEditingRailIndex;
+  if (prevSupplySelectedIndex === nextIndex) return;
+  const routeGroups = supplySvg?._routeGroups;
+  if (routeGroups) {
+    if (prevSupplySelectedIndex !== null) {
+      const prevGroup = routeGroups.get(prevSupplySelectedIndex);
+      if (prevGroup?._lines) {
+        for (const line of prevGroup._lines) line.style.filter = '';
+      }
+    }
+    if (nextIndex !== null) {
+      const nextGroup = routeGroups.get(nextIndex);
+      if (nextGroup?._lines) {
+        for (const line of nextGroup._lines) line.style.filter = 'drop-shadow(0 0 2px white)';
+      }
+    }
+  }
+  prevSupplySelectedIndex = nextIndex;
+}
+
+function renderSupplyDraftAndSelectionOnly() {
+  if (!supplyRoutesRendered) {
+    renderSupplyOverlay();
+    return;
+  }
+  syncSupplyRailSelectState();
+  syncSupplyRouteSelectionHighlight();
+  renderSupplyDraftLayer();
+  renderSupplyProvinceSelection();
+}
+
+function updateSupplyRailLevelInPlace(index, level) {
+  if (!supplyRoutesRendered || !supplySvg?._routeGroups?.has(index)) {
+    renderSupplyOverlay();
+    return;
+  }
+  const group = supplySvg._routeGroups.get(index);
+  if (group._titleEl) {
+    group._titleEl.textContent = `철도 ${index + 1} · Lv.${level} · 좌클릭 +1 / 우클릭 −1 · Shift+좌클릭 삭제`;
+  }
+  const strokeWidthStr = String(2 + level * 0.5);
+  const labelText = `Lv.${level}`;
+  if (group._lines) {
+    for (const line of group._lines) line.style.strokeWidth = strokeWidthStr;
+  }
+  if (group._labels) {
+    for (const label of group._labels) label.textContent = labelText;
+  }
+  const select = $('#supply-rail-list');
+  const option = select?.options?.[index + 1];
+  if (option && state.railways[index]) {
+    option.textContent = `철도 ${index + 1} · Lv.${level} · ${state.railways[index].provinces.length}개`;
+  }
+  renderSupplyWarningsOnly();
+}
+
+function renderSupplyHubsOnly() {
+  if (!supplyRoutesRendered) {
+    renderSupplyOverlay();
+    return;
+  }
+  ensureSupplySvgLayers();
+  const ns = 'http://www.w3.org/2000/svg';
+  supplyHubsLayer.replaceChildren();
+  supplyHubCircles = [];
+  const frag = document.createDocumentFragment();
+  const hubRadius = String(6 / Math.max(state.zoom, 0.05));
   for (const node of state.supplyNodes) {
     const point = supplyPointForProvince(node.province);
     if (!point) continue;
@@ -1057,7 +1320,7 @@ function renderSupplyOverlay() {
     circle.dataset.provinceId = String(node.province);
     circle.setAttribute('cx', String(point[0]));
     circle.setAttribute('cy', String(point[1]));
-    circle.setAttribute('r', String(6 / Math.max(state.zoom, 0.05)));
+    circle.setAttribute('r', hubRadius);
     circle.addEventListener('mousedown', event => {
       if (state.mode !== 'supply') return;
       event.preventDefault();
@@ -1071,9 +1334,92 @@ function renderSupplyOverlay() {
     const title = document.createElementNS(ns, 'title');
     title.textContent = `보급허브 ${node.province} · Shift+좌클릭 삭제`;
     circle.appendChild(title);
-    supplySvg.appendChild(circle);
+    supplyHubCircles.push(circle);
+    frag.appendChild(circle);
   }
-  renderSupplyWarnings(ns);
+  supplyHubsLayer.appendChild(frag);
+}
+
+function renderSupplyWarningsOnly() {
+  if (!ensureSupplySvgLayers()) return;
+  const ns = 'http://www.w3.org/2000/svg';
+  supplyWarningsLayer.replaceChildren();
+  supplyWarningZoomItems = [];
+  if (!state.supplyWarnings.length) return;
+  const frag = document.createDocumentFragment();
+  const zoom = Math.max(state.zoom, 0.05);
+  const rStr = String(8 / zoom);
+  const yStr = String(3.5 / zoom);
+  const fsStr = String(11 / zoom);
+  for (const warning of state.supplyWarnings) {
+    const fromPoint = warning.from !== undefined
+      ? supplyPointForProvince(warning.from) : null;
+    const toPoint = warning.to !== undefined
+      ? supplyPointForProvince(warning.to) : null;
+    const provincePoint = warning.province !== undefined
+      ? supplyPointForProvince(warning.province) : null;
+    let markerPoint = provincePoint;
+    if (fromPoint && toPoint) {
+      const segment = document.createElementNS(ns, 'line');
+      segment.setAttribute('class', 'supply-warning-segment');
+      segment.setAttribute('x1', String(fromPoint[0]));
+      segment.setAttribute('y1', String(fromPoint[1]));
+      segment.setAttribute('x2', String(toPoint[0]));
+      segment.setAttribute('y2', String(toPoint[1]));
+      const title = document.createElementNS(ns, 'title');
+      title.textContent = supplyIssueLabel(warning);
+      segment.appendChild(title);
+      frag.appendChild(segment);
+      markerPoint = [
+        (fromPoint[0] + toPoint[0]) / 2,
+        (fromPoint[1] + toPoint[1]) / 2,
+      ];
+    }
+    if (!markerPoint) continue;
+    const marker = document.createElementNS(ns, 'g');
+    marker.setAttribute('class', 'supply-warning-icon');
+    marker.setAttribute('transform', `translate(${markerPoint[0]} ${markerPoint[1]})`);
+    const circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('r', rStr);
+    const text = document.createElementNS(ns, 'text');
+    text.setAttribute('x', '0');
+    text.setAttribute('y', yStr);
+    text.setAttribute('font-size', fsStr);
+    text.textContent = '!';
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = supplyIssueLabel(warning);
+    marker.append(circle, text, title);
+    supplyWarningZoomItems.push({ circle, text });
+    frag.appendChild(marker);
+  }
+  supplyWarningsLayer.appendChild(frag);
+}
+
+function renderSupplyOverlay() {
+  if (!supplySvg) return;
+  ensureSupplySvgLayers();
+  supplySvg.setAttribute('width', String(state.width));
+  supplySvg.setAttribute('height', String(state.height));
+  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
+  supplyRoutesLayer.replaceChildren();
+  refreshSupplyRailList();
+  const selectedIndex = state.supplyEditingRailIndex;
+  const safeZoom = Math.max(state.zoom, 0.05);
+  renderRailwayDisplay(
+    supplyRoutesLayer,
+    state.railways,
+    supplyPointForProvince,
+    safeZoom,
+    selectedIndex,
+    handleSupplyRailPointer,
+    supplySvg,
+  );
+  prevSupplySelectedIndex = selectedIndex;
+  supplyRoutesRendered = Boolean(state.supplyCentroids || state.railways.length === 0);
+  state.supplyRenderedZoom = state.zoom;
+  renderSupplyDraftLayer();
+  renderSupplyHubsOnly();
+  renderSupplyWarningsOnly();
   renderSupplyProvinceSelection();
 }
 
@@ -1093,50 +1439,6 @@ function supplyIssueLabel(issue) {
   }
   if (issue?.province !== undefined) return `${label} (${issue.province})`;
   return label;
-}
-
-function renderSupplyWarnings(ns) {
-  for (const warning of state.supplyWarnings) {
-    const fromPoint = warning.from !== undefined
-      ? supplyPointForProvince(warning.from) : null;
-    const toPoint = warning.to !== undefined
-      ? supplyPointForProvince(warning.to) : null;
-    const provincePoint = warning.province !== undefined
-      ? supplyPointForProvince(warning.province) : null;
-    let markerPoint = provincePoint;
-    if (fromPoint && toPoint) {
-      const segment = document.createElementNS(ns, 'line');
-      segment.setAttribute('class', 'supply-warning-segment');
-      segment.setAttribute('x1', String(fromPoint[0]));
-      segment.setAttribute('y1', String(fromPoint[1]));
-      segment.setAttribute('x2', String(toPoint[0]));
-      segment.setAttribute('y2', String(toPoint[1]));
-      const title = document.createElementNS(ns, 'title');
-      title.textContent = supplyIssueLabel(warning);
-      segment.appendChild(title);
-      supplySvg.appendChild(segment);
-      markerPoint = [
-        (fromPoint[0] + toPoint[0]) / 2,
-        (fromPoint[1] + toPoint[1]) / 2,
-      ];
-    }
-    if (!markerPoint) continue;
-    const zoom = Math.max(state.zoom, 0.05);
-    const marker = document.createElementNS(ns, 'g');
-    marker.setAttribute('class', 'supply-warning-icon');
-    marker.setAttribute('transform', `translate(${markerPoint[0]} ${markerPoint[1]})`);
-    const circle = document.createElementNS(ns, 'circle');
-    circle.setAttribute('r', String(8 / zoom));
-    const text = document.createElementNS(ns, 'text');
-    text.setAttribute('x', '0');
-    text.setAttribute('y', String(3.5 / zoom));
-    text.setAttribute('font-size', String(11 / zoom));
-    text.textContent = '!';
-    const title = document.createElementNS(ns, 'title');
-    title.textContent = supplyIssueLabel(warning);
-    marker.append(circle, text, title);
-    supplySvg.appendChild(marker);
-  }
 }
 
 function isRailSupplyWarning(warning) {
@@ -1173,18 +1475,32 @@ function insertSupplyRailWarnings(index, warnings = []) {
   state.supplyWarnings.push(...warnings.map(warning => ({ ...warning, index })));
 }
 
-async function refreshSupplyWarnings() {
-  try {
-    const result = await window.pywebview.api.validate_supply_network();
-    if (!result || !result.ok) return;
-    state.supplyWarnings = [
-      ...(result.issues || []),
-      ...(result.warnings || []),
-    ];
-    state.supplyWarningsLoaded = true;
-    renderSupplyOverlay();
-  } catch (error) {
-    console.error('supply validation failed', error);
+let supplyWarningsPromise = null;
+
+async function refreshSupplyWarnings(renderWhenDone = true) {
+  if (!supplyWarningsPromise) {
+    supplyWarningsPromise = (async () => {
+      try {
+        const result = await window.pywebview.api.validate_supply_network();
+        if (!result || !result.ok) return false;
+        state.supplyWarnings = [
+          ...(result.issues || []),
+          ...(result.warnings || []),
+        ];
+        state.supplyWarningsLoaded = true;
+        return true;
+      } catch (error) {
+        console.error('supply validation failed', error);
+        return false;
+      } finally {
+        supplyWarningsPromise = null;
+      }
+    })();
+  }
+  const ok = await supplyWarningsPromise;
+  if (ok && renderWhenDone && state.mode === 'supply') {
+    if (supplyRoutesRendered) renderSupplyWarningsOnly();
+    else renderSupplyOverlay();
   }
 }
 
@@ -1234,7 +1550,7 @@ async function handleSupplyHubClick(x, y, remove = false, provinceId = provinceI
   }
   state.redoStack = [];
   updateUndoButtons();
-  renderSupplyOverlay();
+  renderSupplyHubsOnly();
   $('#supply-edit-readout').textContent =
     `보급 허브 ${remove ? '삭제' : '추가'} 완료 · 프로빈스 ${provinceId}`;
   setStatus(`보급 허브 ${remove ? '삭제' : '추가'}: 프로빈스 ${provinceId}`);
@@ -1249,7 +1565,7 @@ function appendSupplyRailProvince(x, y) {
   $('#supply-edit-readout').textContent =
     `${state.supplyEditingRailIndex === null ? '새 철도' : `철도 ${state.supplyEditingRailIndex + 1} 편집`} · ` +
     `${state.supplyRailDraft.length}개 프로빈스 선택`;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
 }
 
 function handleSupplyRailClick(x, y) {
@@ -1257,7 +1573,7 @@ function handleSupplyRailClick(x, y) {
   const provinceId = provinceIdAtPixel(x, y);
   if (provinceId === null) return;
   const rgb = state.provinceRgbById.get(provinceId);
-  const colorKey = rgb?.join(',');
+  const colorKey = rgb ? `${rgb[0]},${rgb[1]},${rgb[2]}` : '';
   if (!rgb || state.seaRgbSet.has(colorKey) || state.lakeRgbSet.has(colorKey) ||
       !state.assignments.has(provinceId)) {
     setStatus('철도는 스테이트에 할당된 육지 프로빈스에서 연결하세요.');
@@ -1266,7 +1582,7 @@ function handleSupplyRailClick(x, y) {
   const previousPosition = state.supplyRailDraft.indexOf(provinceId);
   if (previousPosition >= 0) {
     state.supplyRailDraft = state.supplyRailDraft.slice(0, previousPosition + 1);
-    renderSupplyOverlay();
+    renderSupplyDraftAndSelectionOnly();
   } else if (state.supplyRailDraft.length) {
     const start = state.supplyRailAnchor || supplyPointForProvince(state.supplyRailDraft.at(-1));
     if (!start) {setStatus('경로 시작 위치를 계산 중입니다. 잠시 후 다시 클릭하세요.'); return;}
@@ -1311,7 +1627,7 @@ async function changeSupplyRailLevel(index, delta) {
     state.redoStack = [];
     if (state.supplyEditingRailIndex === index) $('#supply-rail-level').value = String(level);
     updateUndoButtons();
-    renderSupplyOverlay();
+    updateSupplyRailLevelInPlace(index, level);
     $('#supply-edit-readout').textContent = `철도 ${index + 1} · Lv.${before.level} → Lv.${level}`;
     setStatus(`철도 ${index + 1} 레벨 변경: ${level}`);
   } catch (error) {
@@ -1333,7 +1649,8 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
   while (safety-- > 0) {
     const provinceId = provinceIdAtPixel(x, y);
     const rgb = state.provinceRgbById.get(provinceId);
-    if (!rgb || state.seaRgbSet.has(rgb.join(',')) || state.lakeRgbSet.has(rgb.join(',')) ||
+    const colorKey = rgb ? `${rgb[0]},${rgb[1]},${rgb[2]}` : '';
+    if (!rgb || state.seaRgbSet.has(colorKey) || state.lakeRgbSet.has(colorKey) ||
         !state.assignments.has(provinceId)) {
       setStatus('연결 구간이 바다·미등록·미할당 프로빈스를 지납니다. 다른 지점을 선택하세요.');
       return false;
@@ -1345,8 +1662,6 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
       selectionSeeds.push([x, y]);
     }
     if (x === x1 && y === y1) break;
-    // A 4-connected supercover path never jumps diagonally across a corner,
-    // so every province transition actually follows painted map pixels.
     if ((1 + 2 * steppedX) * dy < (1 + 2 * steppedY) * dx) {
       x += sx;
       steppedX += 1;
@@ -1363,7 +1678,7 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
     $('#supply-edit-readout').textContent =
       `${state.supplyEditingRailIndex === null ? '새 철도' : `철도 ${state.supplyEditingRailIndex + 1} 편집`} · ` +
       `${state.supplyRailDraft.length}개 프로빈스 선택`;
-    renderSupplyOverlay();
+    renderSupplyDraftAndSelectionOnly();
   }
   return true;
 }
@@ -1379,7 +1694,7 @@ function beginSupplyRailEdit(index) {
   $('#supply-rail-list').value = String(index);
   $('#supply-edit-readout').textContent =
     `철도 ${index + 1} 편집 중 · 경로의 프로빈스를 클릭해 뒤 구간을 줄이거나 새 지점으로 연장 · 적용으로 확정`;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
 }
 
 function cancelSupplyRailway(announce = true) {
@@ -1387,7 +1702,7 @@ function cancelSupplyRailway(announce = true) {
   state.supplyRailAnchor = null;
   state.supplyRailDraft = [];
   state.supplyEditingRailIndex = null;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
   if (announce) {
     $('#supply-edit-readout').textContent = '철도 편집 취소 · 좌클릭으로 새 경로 작성';
   }
@@ -1520,6 +1835,26 @@ async function deleteSupplyRailway(index) {
   setStatus(`철도 ${index + 1} 삭제 완료`);
 }
 
+function applySupplyZoomUpdates(safeZoom) {
+  const hubR = String(6 / safeZoom);
+  for (let i = 0; i < supplyHubCircles.length; i++) {
+    supplyHubCircles[i].setAttribute('r', hubR);
+  }
+  updateRailwayDisplayZoom(supplySvg, safeZoom);
+  if (supplyWarningZoomItems.length > 0) {
+    const warnR = String(8 / safeZoom);
+    const warnY = String(3.5 / safeZoom);
+    const warnFs = String(11 / safeZoom);
+    for (let i = 0; i < supplyWarningZoomItems.length; i++) {
+      const item = supplyWarningZoomItems[i];
+      item.circle.setAttribute('r', warnR);
+      item.text.setAttribute('y', warnY);
+      item.text.setAttribute('font-size', warnFs);
+    }
+  }
+  state.supplyRenderedZoom = state.zoom;
+}
+
 function applyTransform() {
   if (buildingEditor.active) buildingEditor.view.schedule();
   const t = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
@@ -1534,19 +1869,7 @@ function applyTransform() {
   applyProvinceMoveCanvasTransform();
   applySupportLassoCanvasTransform();
   if (state.mode === 'supply' && state.supplyRenderedZoom !== state.zoom) {
-    const safeZoom = Math.max(state.zoom, 0.05);
-    supplySvg.querySelectorAll('.supply-hub').forEach(circle => {
-      circle.setAttribute('r', String(6 / safeZoom));
-    });
-    updateRailwayDisplayZoom(supplySvg, safeZoom);
-    supplySvg.querySelectorAll('.supply-warning-icon circle').forEach(circle => {
-      circle.setAttribute('r', String(8 / safeZoom));
-    });
-    supplySvg.querySelectorAll('.supply-warning-icon text').forEach(text => {
-      text.setAttribute('y', String(3.5 / safeZoom));
-      text.setAttribute('font-size', String(11 / safeZoom));
-    });
-    state.supplyRenderedZoom = state.zoom;
+    applySupplyZoomUpdates(Math.max(state.zoom, 0.05));
   }
   terrainLayerCanvas.style.transform = t;
   if (state.referenceLayers.length > 0) {
@@ -4178,9 +4501,7 @@ function setMode(name) {
     } else if (name === 'supply') {
       ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'pointer';
-      ensureSupplyCentroids();
-      renderSupplyOverlay();
-      refreshSupplyWarnings();
+      enterSupplyMode();
     } else if (name === 'reference') {
       ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'default';
@@ -5888,7 +6209,7 @@ async function finishProvinceMoveDrag() {
     state.stateImageDirty = true;
     state.regionImageDirty = true;
     state.protectOverlayDirty = true;
-    state.supplyCentroids = null;
+    invalidateSupplyCentroids();
     state.supplySelectionKey = '';
     flushCanvasDirty();
     markProvinceBordersDirty(changes);
@@ -6618,13 +6939,13 @@ async function undo() {
       if (index >= 0) state.supplyNodes.splice(index, 1);
       state.supplyTemporaryPoints.delete(stroke.node.province);
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 추가 실행취소: 프로빈스 ${stroke.node.province}`);
     } else {
       state.supplyNodes.splice(stroke.index, 0, { ...stroke.node });
       state.supplyTemporaryPoints.set(stroke.node.province, [stroke.x, stroke.y]);
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 삭제 실행취소: 프로빈스 ${stroke.node.province}`);
     }
     state.historyBusy = false;
@@ -6679,7 +7000,13 @@ async function undo() {
       state.supplyEditingRailIndex = null;
       state.supplyRailDraft = [];
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      if (stroke.before.provinces.length === stroke.after.provinces.length &&
+          stroke.before.provinces.every((p, i) => p === stroke.after.provinces[i])) {
+        renderSupplyDraftAndSelectionOnly();
+        updateSupplyRailLevelInPlace(stroke.index, stroke.before.level);
+      } else {
+        renderSupplyOverlay();
+      }
       setStatus(`철도 ${stroke.index + 1} 수정 실행취소`);
     }
     state.historyBusy = false;
@@ -6764,7 +7091,7 @@ async function undo() {
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.protectOverlayDirty = true;
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
   state.supplySelectionKey = '';
   if (provinceHistoryKind === 'province_move') renderProvinceMoveSelection();
   updateUndoButtons();
@@ -6807,7 +7134,7 @@ async function redo() {
       state.supplyNodes.push({ ...stroke.node });
       state.supplyTemporaryPoints.set(stroke.node.province, [stroke.x, stroke.y]);
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 추가 다시실행: 프로빈스 ${stroke.node.province}`);
     } else {
       const index = state.supplyNodes.findIndex(
@@ -6816,7 +7143,7 @@ async function redo() {
       if (index >= 0) state.supplyNodes.splice(index, 1);
       state.supplyTemporaryPoints.delete(stroke.node.province);
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 삭제 다시실행: 프로빈스 ${stroke.node.province}`);
     }
     state.historyBusy = false;
@@ -6876,7 +7203,13 @@ async function redo() {
       state.supplyEditingRailIndex = null;
       state.supplyRailDraft = [];
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      if (stroke.before.provinces.length === stroke.after.provinces.length &&
+          stroke.before.provinces.every((p, i) => p === stroke.after.provinces[i])) {
+        renderSupplyDraftAndSelectionOnly();
+        updateSupplyRailLevelInPlace(stroke.index, stroke.after.level);
+      } else {
+        renderSupplyOverlay();
+      }
       setStatus(`철도 ${stroke.index + 1} 수정 다시실행`);
     }
     state.historyBusy = false;
@@ -6956,7 +7289,7 @@ async function redo() {
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.protectOverlayDirty = true;
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
   state.supplySelectionKey = '';
   if (provinceHistoryKind === 'province_move') renderProvinceMoveSelection();
   updateUndoButtons();
@@ -7071,7 +7404,8 @@ async function applyLoadedMap(result) {
     level: Number(railway.level),
     provinces: (railway.provinces || []).map(Number),
   }));
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
+  resetSupplySvgCache();
   state.supplyTemporaryPoints = new Map();
   state.supplyRailDraft = [];
   state.supplyRailAnchor = null;
@@ -7270,7 +7604,6 @@ async function applyLoadedMap(result) {
       : '보급망 파일을 사용할 수 없음';
   }
   refreshSupplyRailList();
-  renderSupplyOverlay();
   updateHeightmapBrushReadout();
 
   // 병렬 디코딩된 프로빈스 이미지 → ImageData 추출
@@ -7294,7 +7627,6 @@ async function applyLoadedMap(result) {
     state.mapCanvasBase.countryFillRev = -1;
   }
   invalidatePixelProvinceIdBuffer();
-  renderSupplyOverlay();
 
   // 초기 줌: 캔버스 영역에 맞게 fit
   const wrap = $('#canvas-area');
@@ -8847,6 +9179,32 @@ window.AdjMode = (function () {
     svg.innerHTML = parts.join('');
   }
 
+  let prevAdjMaskRects = [];
+
+  function paintAdjRectMask(rx0, ry0, rx1, ry1, useFrom, fr, fg, fb, useTo, tr, tg, tb) {
+    const src = state.imageData.data;
+    const W = state.width;
+    const rw = rx1 - rx0 + 1;
+    const rh = ry1 - ry0 + 1;
+    if (rw <= 0 || rh <= 0) return;
+    const sub = overlayCtx.createImageData(rw, rh);
+    const out = sub.data;
+    for (let y = ry0; y <= ry1; y++) {
+      let srcOff = (y * W + rx0) * 4;
+      let dstOff = (y - ry0) * rw * 4;
+      for (let x = rx0; x <= rx1; x++, srcOff += 4, dstOff += 4) {
+        const r = src[srcOff], g = src[srcOff + 1], b = src[srcOff + 2];
+        if (useFrom && r === fr && g === fg && b === fb) {
+          out[dstOff] = 255; out[dstOff + 1] = 140; out[dstOff + 2] = 0; out[dstOff + 3] = 140;
+        } else if (useTo && r === tr && g === tg && b === tb) {
+          out[dstOff] = 0; out[dstOff + 1] = 200; out[dstOff + 2] = 220; out[dstOff + 3] = 140;
+        }
+      }
+    }
+    overlayCtx.putImageData(sub, rx0, ry0);
+    prevAdjMaskRects.push({ x: rx0, y: ry0, w: rw, h: rh });
+  }
+
   // ── 프로빈스 영역 색칠 (overlay-canvas) ──
   // 선택된 프로빈스 RGB와 일치하는 모든 픽셀을 반투명으로 칠한다.
   // From=주황, To=청록. 캔버스 좌표는 이미지 픽셀 그대로 (transform이 알아서 적용).
@@ -8858,31 +9216,51 @@ window.AdjMode = (function () {
     if (state.mode !== 'adjacency') return;
 
     if (!fromRgb && !toRgb) {
+      prevAdjMaskRects = [];
       releaseCanvasSurface(overlayCanvas);
       return;
     }
     if (!state.imageData) return;
 
-    const src = state.imageData.data;
     const W = state.width, H = state.height;
-    ensureCanvasSize(overlayCanvas, W, H);
-    const dst = overlayCtx.createImageData(W, H);
-    const out = dst.data;
+    const resized = ensureCanvasSize(overlayCanvas, W, H);
+    if (!resized && prevAdjMaskRects.length > 0) {
+      for (const rect of prevAdjMaskRects) {
+        overlayCtx.clearRect(rect.x, rect.y, rect.w, rect.h);
+      }
+    }
+    prevAdjMaskRects = [];
 
     const [fr, fg, fb] = fromRgb || [-1, -1, -1];
     const [tr, tg, tb] = toRgb || [-1, -1, -1];
+    const bFrom = (fromRgb && fromId !== null) ? getProvincePixelBounds(fromId) : null;
+    const bTo = (toRgb && toId !== null) ? getProvincePixelBounds(toId) : null;
 
-    for (let i = 0; i < src.length; i += 4) {
-      const r = src[i], g = src[i+1], b = src[i+2];
-      if (fromRgb && r === fr && g === fg && b === fb) {
-        // 주황 반투명
-        out[i] = 255; out[i+1] = 140; out[i+2] = 0; out[i+3] = 140;
-      } else if (toRgb && r === tr && g === tg && b === tb) {
-        // 청록 반투명
-        out[i] = 0; out[i+1] = 200; out[i+2] = 220; out[i+3] = 140;
-      }
+    if ((fromRgb && !bFrom) || (toRgb && !bTo)) {
+      paintAdjRectMask(0, 0, W - 1, H - 1, Boolean(fromRgb), fr, fg, fb, Boolean(toRgb), tr, tg, tb);
+      return;
     }
-    overlayCtx.putImageData(dst, 0, 0);
+    if (bFrom && bTo) {
+      const overlaps =
+        bFrom.minX <= bTo.maxX && bTo.minX <= bFrom.maxX &&
+        bFrom.minY <= bTo.maxY && bTo.minY <= bFrom.maxY;
+      if (overlaps) {
+        paintAdjRectMask(
+          Math.min(bFrom.minX, bTo.minX),
+          Math.min(bFrom.minY, bTo.minY),
+          Math.max(bFrom.maxX, bTo.maxX),
+          Math.max(bFrom.maxY, bTo.maxY),
+          true, fr, fg, fb, true, tr, tg, tb,
+        );
+      } else {
+        paintAdjRectMask(bFrom.minX, bFrom.minY, bFrom.maxX, bFrom.maxY, true, fr, fg, fb, false, -1, -1, -1);
+        paintAdjRectMask(bTo.minX, bTo.minY, bTo.maxX, bTo.maxY, false, -1, -1, -1, true, tr, tg, tb);
+      }
+    } else if (bFrom) {
+      paintAdjRectMask(bFrom.minX, bFrom.minY, bFrom.maxX, bFrom.maxY, true, fr, fg, fb, false, -1, -1, -1);
+    } else if (bTo) {
+      paintAdjRectMask(bTo.minX, bTo.minY, bTo.maxX, bTo.maxY, false, -1, -1, -1, true, tr, tg, tb);
+    }
   }
 
   async function handleClick(x, y) {
@@ -8895,12 +9273,14 @@ window.AdjMode = (function () {
       hint.classList.add('warn');
       return;
     }
-    // 백엔드에서 정확한 프로빈스 ID 조회
-    let pid = null;
-    try {
-      const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
-      if (r && r.ok) pid = r.provinceId;
-    } catch (_) {}
+    // 프론트엔드 로컬 매핑에서 즉시 조회하고 없을 때만 백엔드로 폴백
+    let pid = provinceIdAtPixel(x, y);
+    if (pid === null) {
+      try {
+        const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
+        if (r && r.ok) pid = r.provinceId;
+      } catch (_) {}
+    }
     if (pid === null || pid === undefined) {
       hint.textContent = '해당 픽셀에서 프로빈스 ID를 찾을 수 없습니다.';
       hint.classList.add('warn');
@@ -8911,7 +9291,7 @@ window.AdjMode = (function () {
     const [r0, g0, b0] = getPixel(x, y);
     const clickedRgb = [r0, g0, b0];
     // centroid 좌표 (영구 선 표시용은 centroid가 자연스럽지만, 임시 선은 클릭점 그대로)
-    const c = centroidsById ? centroidsById[pid] : null;
+    const c = (centroidsById && centroidsById[pid]) || state.supplyCentroids?.[pid] || null;
     const xy = c ? [c[0], c[1]] : [x, y];
 
     if (fromId === null) {
@@ -9131,14 +9511,22 @@ window.AdjMode = (function () {
   }
 
   async function refreshSelectedProvinceRgbs(fId, tId) {
-    try {
-      const a = await window.pywebview.api.get_province_rgb(fId);
-      if (a && a.ok) fromRgb = a.rgb;
-    } catch (_) {}
-    try {
-      const b = await window.pywebview.api.get_province_rgb(tId);
-      if (b && b.ok) toRgb = b.rgb;
-    } catch (_) {}
+    const localFrom = state.provinceRgbById?.get(fId) || null;
+    const localTo = state.provinceRgbById?.get(tId) || null;
+    if (localFrom) fromRgb = localFrom;
+    else {
+      try {
+        const a = await window.pywebview.api.get_province_rgb(fId);
+        if (a && a.ok) fromRgb = a.rgb;
+      } catch (_) {}
+    }
+    if (localTo) toRgb = localTo;
+    else {
+      try {
+        const b = await window.pywebview.api.get_province_rgb(tId);
+        if (b && b.ok) toRgb = b.rgb;
+      } catch (_) {}
+    }
     repaintProvinceMask();
   }
 
@@ -9403,23 +9791,28 @@ window.AdjMode = (function () {
     if (current && names.includes(current)) ruleInput.value = current;
   }
 
+  function invalidateCentroids() {
+    centroidsById = null;
+  }
+
   // 인접 모드 진입: centroids 로드 + rule 목록 로드 + 영구 인접 목록 로드 → 영구 선 표시.
   async function enter() {
     cache();
-    if (!centroidsById) {
-      try {
-        const r = await window.pywebview.api.get_province_centroids();
-        if (r && r.ok) centroidsById = r.centroids || {};
-      } catch (_) {
-        centroidsById = {};
-      }
+    if (!centroidsById && state.supplyCentroids) {
+      centroidsById = state.supplyCentroids;
     }
-    await populateRuleOptions();
-    await refreshList();
+    const loadCentroids = !centroidsById
+      ? ensureSupplyCentroids(false).then(c => { centroidsById = c || {}; })
+      : Promise.resolve();
+    await Promise.all([
+      loadCentroids,
+      populateRuleOptions(),
+      refreshList(),
+    ]);
     render();
   }
 
   document.addEventListener('DOMContentLoaded', init);
 
-  return { handleClick, render, cancel, enter, repaintProvinceMask };
+  return { handleClick, render, cancel, enter, repaintProvinceMask, invalidateCentroids };
 })();

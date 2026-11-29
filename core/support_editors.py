@@ -778,22 +778,131 @@ def validate_supply_network(
     nodes: list[dict],
     railways: list[dict],
     explicit_adjacency_pairs: set[frozenset[int]] | None = None,
+    *,
+    by_id: dict[int, Province] | None = None,
 ) -> dict:
     """Validate stateful land nodes and contiguous railway province paths."""
-    by_id = {province.id: province for province in provinces}
-    live_colors = find_used_colors(provinces_arr)
+    if by_id is None:
+        by_id = {province.id: province for province in provinces}
     issues: list[dict] = []
     warnings: list[dict] = []
     explicit_adjacency_pairs = explicit_adjacency_pairs or set()
-    seen_nodes: set[int] = set()
 
+    parsed_nodes: list[tuple[int, int, int] | None] = []
+    node_ids: set[int] = set()
     for index, node in enumerate(nodes):
         try:
             level = int(node["level"])
             province_id = int(node["province"])
         except (KeyError, TypeError, ValueError):
             issues.append({"kind": "invalid_node", "index": index})
+            parsed_nodes.append(None)
             continue
+        parsed_nodes.append((index, level, province_id))
+        node_ids.add(province_id)
+
+    parsed_railways: list[tuple[int, int, list[int]] | None] = []
+    rail_ids: set[int] = set()
+    for index, railway in enumerate(railways):
+        try:
+            level = int(railway["level"])
+            province_ids = [int(value) for value in railway["provinces"]]
+        except (KeyError, TypeError, ValueError):
+            issues.append({"kind": "invalid_railway", "index": index})
+            parsed_railways.append(None)
+            continue
+        parsed_railways.append((index, level, province_ids))
+        rail_ids.update(province_ids)
+
+    target_rgbs = {by_id[pid].rgb for pid in rail_ids if pid in by_id}
+    needed_rgbs = target_rgbs | {by_id[pid].rgb for pid in node_ids if pid in by_id}
+    needed_rgbs.discard((0, 0, 0))
+
+    rgb_arr = provinces_arr[..., :3]
+    h, w = rgb_arr.shape[:2]
+    live_colors: set[tuple[int, int, int]] = set()
+    color_adjacency: dict[tuple[int, int, int], set[tuple[int, int, int]]] = {}
+
+    if not needed_rgbs or h == 0 or w == 0:
+        pass
+    elif len(needed_rgbs) == 1 and not target_rgbs:
+        nr, ng, nb = next(iter(needed_rgbs))
+        c_idx = np.flatnonzero(rgb_arr[..., 0] == nr)
+        if c_idx.size:
+            c_idx = c_idx[rgb_arr[..., 1].ravel()[c_idx] == ng]
+        if c_idx.size and np.any(rgb_arr[..., 2].ravel()[c_idx] == nb):
+            live_colors.add((nr, ng, nb))
+    elif len(needed_rgbs) <= 32:
+        r_lut = np.zeros(256, dtype=np.bool_)
+        g_lut = np.zeros(256, dtype=np.bool_)
+        b_lut = np.zeros(256, dtype=np.bool_)
+        needed_packed: dict[int, tuple[int, int, int]] = {}
+        for r, g, b in needed_rgbs:
+            r_lut[r] = True
+            g_lut[g] = True
+            b_lut[b] = True
+            needed_packed[(r << 16) | (g << 8) | b] = (r, g, b)
+        cand_mask = r_lut[rgb_arr[..., 0]]
+        cand_mask &= g_lut[rgb_arr[..., 1]]
+        cand_mask &= b_lut[rgb_arr[..., 2]]
+        cand_idx = np.flatnonzero(cand_mask)
+        del cand_mask
+        if cand_idx.size:
+            c_rgb = rgb_arr.reshape(-1, 3)[cand_idx]
+            c_packed = (
+                (c_rgb[:, 0].astype(np.int32) << 16)
+                | (c_rgb[:, 1].astype(np.int32) << 8)
+                | c_rgb[:, 2].astype(np.int32)
+            )
+            needed_keys = np.fromiter(
+                needed_packed.keys(), dtype=np.int32, count=len(needed_packed)
+            )
+            in_needed = np.isin(c_packed, needed_keys)
+            if np.any(in_needed):
+                matched_packed = c_packed[in_needed]
+                for pk in np.unique(matched_packed).tolist():
+                    rgb_t = needed_packed.get(int(pk))
+                    if rgb_t is not None:
+                        live_colors.add(rgb_t)
+                if target_rgbs:
+                    target_keys = np.fromiter(
+                        ((r << 16) | (g << 8) | b for r, g, b in target_rgbs),
+                        dtype=np.int32,
+                        count=len(target_rgbs),
+                    )
+                    in_target = np.isin(matched_packed, target_keys)
+                    if np.any(in_target):
+                        t_idx = cand_idx[in_needed][in_target]
+                        ys, xs = np.divmod(t_idx, w)
+                        y0 = max(0, int(ys.min()) - 1)
+                        y1 = min(h, int(ys.max()) + 2)
+                        x0 = max(0, int(xs.min()) - 1)
+                        x1 = min(w, int(xs.max()) + 2)
+                        color_adjacency = find_adjacent_colors(
+                            rgb_arr[y0:y1, x0:x1], target_rgbs
+                        )
+    else:
+        from .province_analyzer import rgb_to_int
+        packed = rgb_to_int(rgb_arr)
+        present = np.zeros(1 << 24, dtype=np.bool_)
+        present[packed.ravel()] = True
+        present[0] = False
+        live_colors = {
+            rgb for rgb in needed_rgbs
+            if present[(rgb[0] << 16) | (rgb[1] << 8) | rgb[2]]
+        }
+        del present
+        if target_rgbs:
+            color_adjacency = find_adjacent_colors(
+                rgb_arr, target_rgbs, packed=packed
+            )
+        del packed
+
+    seen_nodes: set[int] = set()
+    for entry in parsed_nodes:
+        if entry is None:
+            continue
+        index, level, province_id = entry
         province = by_id.get(province_id)
         if level != 1:
             issues.append({"kind": "node_level", "index": index, "level": level})
@@ -814,27 +923,18 @@ def validate_supply_network(
             })
         seen_nodes.add(province_id)
 
-    rail_ids = {
-        int(province_id)
-        for railway in railways
-        for province_id in railway.get("provinces", [])
-        if str(province_id).lstrip("-").isdigit()
-    }
-    target_rgbs = {by_id[pid].rgb for pid in rail_ids if pid in by_id}
-    color_adjacency = find_adjacent_colors(provinces_arr, target_rgbs)
-    id_by_rgb = {province.rgb: province.id for province in provinces}
-    id_adjacency = {
-        id_by_rgb[rgb]: {id_by_rgb[n] for n in neighbours if n in id_by_rgb}
-        for rgb, neighbours in color_adjacency.items() if rgb in id_by_rgb
-    }
+    id_adjacency: dict[int, set[int]] = {}
+    if color_adjacency:
+        id_by_rgb = {province.rgb: province.id for province in provinces}
+        id_adjacency = {
+            id_by_rgb[rgb]: {id_by_rgb[n] for n in neighbours if n in id_by_rgb}
+            for rgb, neighbours in color_adjacency.items() if rgb in id_by_rgb
+        }
 
-    for index, railway in enumerate(railways):
-        try:
-            level = int(railway["level"])
-            province_ids = [int(value) for value in railway["provinces"]]
-        except (KeyError, TypeError, ValueError):
-            issues.append({"kind": "invalid_railway", "index": index})
+    for entry in parsed_railways:
+        if entry is None:
             continue
+        index, level, province_ids = entry
         if not 1 <= level <= 5:
             issues.append({"kind": "railway_level", "index": index, "level": level})
         if len(province_ids) < 2:
@@ -855,9 +955,6 @@ def validate_supply_network(
             connected_by_pixels = end in id_adjacency.get(start, set())
             connected_explicitly = frozenset((start, end)) in explicit_adjacency_pairs
             if not connected_by_pixels and not connected_explicitly:
-                # Vanilla contains a handful of railway records that bridge
-                # tiny raster gaps, so lack of a literal 4-pixel border is a
-                # useful visual warning but not a reason to reject the file.
                 warnings.append({
                     "kind": "disjointed_railway", "index": index,
                     "from": start, "to": end,

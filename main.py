@@ -1170,6 +1170,7 @@ class Api(BuildingApi):
                 # Pixel-border validation remains available even if the
                 # optional adjacency file cannot be read.
                 explicit_pairs = set()
+        self._ensure_province_index()
         return validate_supply_buffer(
             self.provinces_arr,
             self.provinces,
@@ -1177,6 +1178,7 @@ class Api(BuildingApi):
             nodes,
             railways,
             explicit_pairs,
+            by_id=self._province_by_id,
         )
 
     def update_supply_network(self, nodes: list[dict], railways: list[dict]) -> dict:
@@ -2862,8 +2864,9 @@ class Api(BuildingApi):
         try:
             arr = self.provinces_arr
             h, w = arr.shape[:2]
-            by_id: dict[int, "Province"] = {p.id: p for p in self.provinces}
-            by_rgb: dict[tuple[int, int, int], "Province"] = {p.rgb: p for p in self.provinces}
+            self._ensure_province_index()
+            by_id = self._province_by_id
+            by_rgb = self._province_by_rgb
 
             f_id, t_id = int(from_id), int(to_id)
             if f_id not in by_id or t_id not in by_id:
@@ -2871,12 +2874,12 @@ class Api(BuildingApi):
             if f_id == t_id:
                 return {"ok": False, "error": "From과 To가 같습니다."}
 
-            # 두 프로빈스의 centroid (간단 계산: 해당 RGB 픽셀의 평균 좌표)
+            # 두 프로빈스의 centroid (채널-0 flatnonzero 단락 평가로 전체 마스크 할당 제거)
             def centroid_of(p):
-                mask = (arr[..., 0] == p.r) & (arr[..., 1] == p.g) & (arr[..., 2] == p.b)
-                if not mask.any():
+                flat_idx = _find_rgb_flat_indices(arr, p.r, p.g, p.b)
+                if flat_idx.size == 0:
                     return None
-                ys, xs = np.where(mask)
+                ys, xs = np.divmod(flat_idx, w)
                 return (float(xs.mean()), float(ys.mean()))
 
             c1 = centroid_of(by_id[f_id])

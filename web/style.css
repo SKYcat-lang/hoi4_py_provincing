@@ -421,6 +421,11 @@ input[type="range"] {
   pointer-events: all;
   cursor: pointer;
 }
+#supply-svg .supply-rail-level.unshifted {
+  transform-box: view-box;
+  transform-origin: 0 0;
+  scale: var(--supply-inv-zoom, 1);
+}
 #supply-svg .supply-hub {
   pointer-events: all;
   cursor: pointer;
