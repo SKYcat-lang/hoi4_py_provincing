@@ -255,6 +255,83 @@ let selectionOverlayFrame = 0;
 let selectionOverlayMaskDirty = true;
 
 const referenceLayerHost = $('#reference-layer-host');
+const canvasAreaEl = $('#canvas-area');
+const statusEl = $('#status');
+const zoomInfoEl = $('#zoom-info');
+const cursorInfoEl = $('#cursor-info');
+const supportBrushPreviewEl = $('#support-brush-preview');
+
+let cachedCanvasAreaRect = null;
+function invalidateCanvasAreaRect() {
+  cachedCanvasAreaRect = null;
+}
+function getCanvasAreaRect() {
+  if (!cachedCanvasAreaRect) {
+    cachedCanvasAreaRect = canvasAreaEl.getBoundingClientRect();
+  }
+  return cachedCanvasAreaRect;
+}
+
+// 24비트 RGB(r<<16 | g<<8 | b) 호수/바다 보호 비트셋 (각 2MiB 지연 할당)
+let lakeRgbBits = null;
+let seaRgbBits = null;
+let waterBitsValid = false;
+let waterBitsLakeSize = -1;
+let waterBitsSeaSize = -1;
+let lastSetRgbPacked = -1;
+let lastSetRgbPid = 0;
+let lastSetRgbMapSize = -1;
+
+function invalidateWaterRgbBitsets() {
+  waterBitsValid = false;
+  lastSetRgbPacked = -1;
+}
+
+function fillRgbBitsetFromKeySet(bits, keySet) {
+  bits.fill(0);
+  for (const k of keySet) {
+    const c1 = k.indexOf(',');
+    const c2 = k.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const r = Number(k.slice(0, c1)) & 0xff;
+    const g = Number(k.slice(c1 + 1, c2)) & 0xff;
+    const b = Number(k.slice(c2 + 1)) & 0xff;
+    const packed = (r << 16) | (g << 8) | b;
+    bits[packed >>> 3] |= 1 << (packed & 7);
+  }
+}
+
+function ensureWaterRgbBitsets() {
+  if (waterBitsValid &&
+      waterBitsLakeSize === state.lakeRgbSet.size &&
+      waterBitsSeaSize === state.seaRgbSet.size &&
+      lakeRgbBits && seaRgbBits) {
+    return;
+  }
+  if (!lakeRgbBits) lakeRgbBits = new Uint8Array(1 << 21);
+  if (!seaRgbBits) seaRgbBits = new Uint8Array(1 << 21);
+  fillRgbBitsetFromKeySet(lakeRgbBits, state.lakeRgbSet);
+  fillRgbBitsetFromKeySet(seaRgbBits, state.seaRgbSet);
+  waterBitsLakeSize = state.lakeRgbSet.size;
+  waterBitsSeaSize = state.seaRgbSet.size;
+  waterBitsValid = true;
+}
+
+// 높이맵/강 브러시 스트로크 원본값 스탬프 버퍼 (모드 사용 시에만 지연 할당)
+let strokeOrigValues = null;
+let strokeOrigIndices = [];
+function ensureStrokeOrigBuffer() {
+  const total = state.width * state.height;
+  if (!strokeOrigValues || strokeOrigValues.length !== total) {
+    strokeOrigValues = new Int16Array(total);
+    strokeOrigValues.fill(-1);
+  }
+  strokeOrigIndices.length = 0;
+}
+function releaseStrokeOrigBuffer() {
+  strokeOrigValues = null;
+  strokeOrigIndices.length = 0;
+}
 
 // X-crossing 좌표 [(x,y), ...]
 state.xcrossings = [];
@@ -268,10 +345,17 @@ function rgbToHex([r, g, b]) {
   const h = (n) => n.toString(16).padStart(2, '0');
   return `#${h(r)}${h(g)}${h(b)}`;
 }
-function setStatus(msg) { $('#status').textContent = msg; }
+function setStatus(msg) {
+  if (statusEl.textContent !== msg) statusEl.textContent = msg;
+}
 
+let lastZoomPct = -1;
 function updateZoomLabel() {
-  $('#zoom-info').textContent = `${Math.round(state.zoom * 100)}%`;
+  const pct = Math.round(state.zoom * 100);
+  if (pct !== lastZoomPct) {
+    lastZoomPct = pct;
+    zoomInfoEl.textContent = `${pct}%`;
+  }
 }
 function updateCurrentColorLabel() {
   $('#current-swatch').style.background = rgbToHex(state.currentRgb);
@@ -745,21 +829,21 @@ function refreshSupportEditorLayers() {
 }
 
 function updateSupportBrushPreview(clientX, clientY) {
-  const preview = $('#support-brush-preview');
-  const area = $('#canvas-area');
-  if (!preview || !area || state.mode !== 'heightmap' ||
+  const preview = supportBrushPreviewEl;
+  if (!preview || !canvasAreaEl || state.mode !== 'heightmap' ||
       !state.heightmapEditable || state.tool !== 'brush') {
-    if (preview) preview.style.display = 'none';
+    if (preview && preview.style.display !== 'none') preview.style.display = 'none';
     return;
   }
-  const [x, y] = screenToPixel(clientX, clientY);
+  const rect = getCanvasAreaRect();
+  const x = Math.floor((clientX - rect.left - state.panX) / state.zoom);
+  const y = Math.floor((clientY - rect.top - state.panY) / state.zoom);
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
-    preview.style.display = 'none';
+    if (preview.style.display !== 'none') preview.style.display = 'none';
     return;
   }
-  const rect = area.getBoundingClientRect();
   const diameter = Math.max(2, heightmapBrushSettings().radius * 2 * state.zoom);
-  preview.style.display = 'block';
+  if (preview.style.display !== 'block') preview.style.display = 'block';
   preview.style.width = `${diameter}px`;
   preview.style.height = `${diameter}px`;
   preview.style.left = `${clientX - rect.left - diameter / 2}px`;
@@ -778,8 +862,13 @@ function cloneSupplyNetwork() {
 
 function provinceIdAtPixel(x, y) {
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return null;
-  const [r, g, b] = getPixel(x, y);
-  return state.rgbToProvinceId.get(`${r},${g},${b}`) ?? null;
+  if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
+    const pid = state.pixelProvinceIds[y * state.width + x];
+    return pid > 0 ? pid : null;
+  }
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  return state.rgbToProvinceId.get(`${buf[off]},${buf[off + 1]},${buf[off + 2]}`) ?? null;
 }
 
 function supplyPointForProvince(provinceId) {
@@ -1388,49 +1477,43 @@ async function deleteSupplyRailway(index) {
 }
 
 function applyTransform() {
-  buildingEditor.view.schedule();
+  if (buildingEditor.active) buildingEditor.view.schedule();
   const t = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
-  canvas.style.transformOrigin = '0 0';
   canvas.style.transform = t;
-  overlayCanvas.style.transformOrigin = '0 0';
   overlayCanvas.style.transform = t;
-  protectCanvas.style.transformOrigin = '0 0';
   protectCanvas.style.transform = t;
-  riversLayerCanvas.style.transformOrigin = '0 0';
   riversLayerCanvas.style.transform = t;
-  heightmapLayerCanvas.style.transformOrigin = '0 0';
   heightmapLayerCanvas.style.transform = t;
-  supplySvg.style.transformOrigin = '0 0';
   supplySvg.style.transform = t;
-  supplySelectionCanvas.style.transformOrigin = '0 0';
   supplySelectionCanvas.style.transform = t;
-  provinceMoveHoleCanvas.style.transformOrigin = '0 0';
   provinceMoveHoleCanvas.style.transform = t;
   applyProvinceMoveCanvasTransform();
   applySupportLassoCanvasTransform();
-  supplySvg.querySelectorAll('.supply-hub').forEach(circle => {
-    circle.setAttribute('r', String(6 / state.zoom));
-  });
   if (state.mode === 'supply' && state.supplyRenderedZoom !== state.zoom) {
-    updateRailwayDisplayZoom(supplySvg, Math.max(state.zoom, 0.05));
+    const safeZoom = Math.max(state.zoom, 0.05);
+    supplySvg.querySelectorAll('.supply-hub').forEach(circle => {
+      circle.setAttribute('r', String(6 / safeZoom));
+    });
+    updateRailwayDisplayZoom(supplySvg, safeZoom);
+    supplySvg.querySelectorAll('.supply-warning-icon circle').forEach(circle => {
+      circle.setAttribute('r', String(8 / safeZoom));
+    });
+    supplySvg.querySelectorAll('.supply-warning-icon text').forEach(text => {
+      text.setAttribute('y', String(3.5 / safeZoom));
+      text.setAttribute('font-size', String(11 / safeZoom));
+    });
     state.supplyRenderedZoom = state.zoom;
   }
-  supplySvg.querySelectorAll('.supply-warning-icon circle').forEach(circle => {
-    circle.setAttribute('r', String(8 / state.zoom));
-  });
-  supplySvg.querySelectorAll('.supply-warning-icon text').forEach(text => {
-    text.setAttribute('y', String(3.5 / state.zoom));
-    text.setAttribute('font-size', String(11 / state.zoom));
-  });
-  terrainLayerCanvas.style.transformOrigin = '0 0';
   terrainLayerCanvas.style.transform = t;
-  referenceLayerHost.style.width = `${state.width}px`;
-  referenceLayerHost.style.height = `${state.height}px`;
-  referenceLayerHost.style.transform = t;
-  referenceLayerHost.style.setProperty('--reference-handle-size', `${10 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-pivot-size', `${12 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-rotate-offset', `${28 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-border-width', `${1 / state.zoom}px`);
+  if (state.referenceLayers.length > 0) {
+    referenceLayerHost.style.width = `${state.width}px`;
+    referenceLayerHost.style.height = `${state.height}px`;
+    referenceLayerHost.style.transform = t;
+    referenceLayerHost.style.setProperty('--reference-handle-size', `${10 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-pivot-size', `${12 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-rotate-offset', `${28 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-border-width', `${1 / state.zoom}px`);
+  }
   updateZoomLabel();
   scheduleProvinceBorderRender();
   scheduleSelectionOverlayRender();
@@ -1441,17 +1524,17 @@ function applyTransform() {
 }
 
 function screenToPixel(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
-  const x = (clientX - rect.left) / state.zoom;
-  const y = (clientY - rect.top) / state.zoom;
+  const rect = getCanvasAreaRect();
+  const x = (clientX - rect.left - state.panX) / state.zoom;
+  const y = (clientY - rect.top - state.panY) / state.zoom;
   return [Math.floor(x), Math.floor(y)];
 }
 
 function screenToMapPoint(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
+  const rect = getCanvasAreaRect();
   return [
-    (clientX - rect.left) / state.zoom,
-    (clientY - rect.top) / state.zoom,
+    (clientX - rect.left - state.panX) / state.zoom,
+    (clientY - rect.top - state.panY) / state.zoom,
   ];
 }
 
@@ -1473,9 +1556,18 @@ function setPixelRaw(x, y, r, g, b) {
   markDirtyPixel(dirtyRects.province, x, y);
   state.provincePixelsRevision++;
   if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
-    const pid = (r === 0 && g === 0 && b === 0)
-      ? 0
-      : (state.rgbToProvinceId.get(`${r},${g},${b}`) || 0);
+    const packed = (r << 16) | (g << 8) | b;
+    let pid;
+    if (packed === 0) {
+      pid = 0;
+    } else if (packed === lastSetRgbPacked && lastSetRgbMapSize === state.rgbToProvinceId.size) {
+      pid = lastSetRgbPid;
+    } else {
+      pid = state.rgbToProvinceId.get(`${r},${g},${b}`) || 0;
+      lastSetRgbPacked = packed;
+      lastSetRgbPid = pid;
+      lastSetRgbMapSize = state.rgbToProvinceId.size;
+    }
     if (pid <= 65535 || state.pixelProvinceIds instanceof Uint32Array) {
       state.pixelProvinceIds[pixelIndex] = pid;
       if (pid > state.maxProvinceId) state.maxProvinceId = pid;
@@ -1548,6 +1640,7 @@ function refreshHeightmapDisplay() {
   for (let index = 0; index < state.heightmapValueBuf.length; index++) {
     setHeightmapDisplayPixel(index * 4, state.heightmapValueBuf[index]);
   }
+  resetDirtyRect(dirtyRects.heightmap);
   if (heightmapLayerCanvas.width === state.width &&
       heightmapLayerCanvas.height === state.height) {
     heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
@@ -1570,17 +1663,26 @@ function getRiverIndex(x, y) {
 }
 
 function riverBackgroundIndex(x, y) {
-  const [r, g, b] = getPixel(x, y);
-  const key = rgbKey(r, g, b);
-  return state.seaRgbSet.has(key) || state.lakeRgbSet.has(key) ? 254 : 255;
+  ensureWaterRgbBitsets();
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  const packed = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2];
+  const byteIdx = packed >>> 3;
+  const bitMask = 1 << (packed & 7);
+  return ((seaRgbBits[byteIdx] | lakeRgbBits[byteIdx]) & bitMask) ? 254 : 255;
 }
 
 function protectedProvinceKindAt(x, y) {
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return null;
-  const [r, g, b] = getPixel(x, y);
-  const key = rgbKey(r, g, b);
-  if (state.protectLakes && state.lakeRgbSet.has(key)) return 'lake';
-  if (state.protectSea && state.seaRgbSet.has(key)) return 'sea';
+  if (!state.protectLakes && !state.protectSea) return null;
+  ensureWaterRgbBitsets();
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  const packed = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2];
+  const byteIdx = packed >>> 3;
+  const bitMask = 1 << (packed & 7);
+  if (state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) return 'lake';
+  if (state.protectSea && (seaRgbBits[byteIdx] & bitMask)) return 'sea';
   return null;
 }
 
@@ -1593,30 +1695,39 @@ function setRiverPixelRaw(x, y, index) {
 }
 
 function paintPixel(x, y) {
-  if (x < 0 || y < 0 || x >= state.width || y >= state.height) return;
+  const w = state.width;
+  if (x < 0 || y < 0 || x >= w || y >= state.height) return;
 
-  const cur = getPixel(x, y);
+  const off = (y * w + x) * 4;
+  const buf = state.pixelBuf;
+  const r0 = buf[off];
+  const g0 = buf[off + 1];
+  const b0 = buf[off + 2];
 
   // 스트로크 잠금: 시작 시점 색과 같은 픽셀만 허용 (실수로 다른 프로빈스 침범 방지)
   const lock = state.strokeLockRgb;
   if (lock !== null) {
-    if (cur[0] !== lock[0] || cur[1] !== lock[1] || cur[2] !== lock[2]) return;
+    if (r0 !== lock[0] || g0 !== lock[1] || b0 !== lock[2]) return;
   }
 
-  // 보호 토글 검사
-  const key = rgbKey(cur[0], cur[1], cur[2]);
-  if (state.protectLakes && state.lakeRgbSet.has(key)) return;
-  if (state.protectSea && state.seaRgbSet.has(key)) return;
-
   const [r, g, b] = state.currentRgb;
-  if (cur[0] === r && cur[1] === g && cur[2] === b) return; // 변화 없음
+  if (r0 === r && g0 === g && b0 === b) return; // 변화 없음
 
-  // 스트로크 변경분 기록 (Undo용에는 첫 변경만 기록)
-  state.strokeChanges.push([x, y, cur[0], cur[1], cur[2]]);
+  // 보호 토글 검사 (24-bit RGB 비트셋: 문자열/배열 할당 0)
+  if (state.protectLakes || state.protectSea) {
+    ensureWaterRgbBitsets();
+    const packed = (r0 << 16) | (g0 << 8) | b0;
+    const byteIdx = packed >>> 3;
+    const bitMask = 1 << (packed & 7);
+    if (state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) return;
+    if (state.protectSea && (seaRgbBits[byteIdx] & bitMask)) return;
+  }
+
+  // 스트로크 변경분 기록
+  state.strokeChanges.push([x, y, r0, g0, b0]);
   state.strokePixels.push([x, y]);
 
   setPixelRaw(x, y, r, g, b);
-  state.stateImageDirty = true;  // 스테이트 맵 캐시 무효화
 }
 
 function paintTerrainPixel(x, y) {
@@ -1672,34 +1783,54 @@ function heightmapBrushSettings() {
   };
 }
 
-function paintHeightmapBrush(centerX, centerY) {
+function paintHeightmapBrush(centerX, centerY, settings = heightmapBrushSettings()) {
   if (!state.heightmapEditable || !state.heightmapValueBuf) return;
-  const { radius, strength, target } = heightmapBrushSettings();
+  const { radius, strength, target } = settings;
+  const radiusSq = radius * radius;
+  const invRadius = 1 / Math.max(radius, 0.5);
+  const w = state.width;
   const minX = Math.max(0, Math.floor(centerX - radius));
-  const maxX = Math.min(state.width - 1, Math.ceil(centerX + radius));
+  const maxX = Math.min(w - 1, Math.ceil(centerX + radius));
   const minY = Math.max(0, Math.floor(centerY - radius));
   const maxY = Math.min(state.height - 1, Math.ceil(centerY + radius));
+  const checkWater = state.protectLakes || state.protectSea;
+  if (checkWater) ensureWaterRgbBitsets();
+  const pBuf = state.pixelBuf;
+  const valBuf = state.heightmapValueBuf;
+  const targetSign = Math.sign(target);
+
   for (let y = minY; y <= maxY; y++) {
+    const dy = y + 0.5 - centerY;
+    const dySq = dy * dy;
+    const rowBase = y * w;
     for (let x = minX; x <= maxX; x++) {
       const dx = x + 0.5 - centerX;
-      const dy = y + 0.5 - centerY;
-      const distance = Math.hypot(dx, dy);
-      if (distance > radius) continue;
-      // Protection is based on the live provinces.bmp pixel, never on the
-      // greyscale height value. A large soft brush may cross a coastline, so
-      // every affected pixel must be checked independently.
-      if (protectedProvinceKindAt(x, y)) continue;
-      const falloff = Math.max(0, 1 - distance / Math.max(radius, 0.5));
-      const current = getHeightmapValue(x, y);
+      const distSq = dx * dx + dySq;
+      if (distSq > radiusSq) continue;
+      const key = rowBase + x;
+      if (checkWater) {
+        const pOff = key * 4;
+        const packed = (pBuf[pOff] << 16) | (pBuf[pOff + 1] << 8) | pBuf[pOff + 2];
+        const byteIdx = packed >>> 3;
+        const bitMask = 1 << (packed & 7);
+        if ((state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) ||
+            (state.protectSea && (seaRgbBits[byteIdx] & bitMask))) {
+          continue;
+        }
+      }
+      const distance = Math.sqrt(distSq);
+      const falloff = Math.max(0, 1 - distance * invRadius);
+      const current = valBuf[key];
       let next = Math.round(current + (target - current) * strength * falloff);
       if (next === current && current !== target && falloff > 0.35) {
-        next = current + Math.sign(target - current);
+        next = current + (target > current ? 1 : (target < current ? -1 : targetSign));
       }
-      next = Math.max(0, Math.min(255, next));
+      if (next < 0) next = 0;
+      else if (next > 255) next = 255;
       if (next === current) continue;
-      const key = y * state.width + x;
-      if (!state.heightmapStrokeOriginals.has(key)) {
-        state.heightmapStrokeOriginals.set(key, current);
+      if (strokeOrigValues && strokeOrigValues[key] < 0) {
+        strokeOrigValues[key] = current;
+        strokeOrigIndices.push(key);
       }
       setHeightmapPixelRaw(x, y, next);
     }
@@ -1707,12 +1838,12 @@ function paintHeightmapBrush(centerX, centerY) {
 }
 
 function paintHeightmapLine(x0, y0, x1, y1) {
-  const radius = heightmapBrushSettings().radius;
+  const settings = heightmapBrushSettings();
   const distance = Math.hypot(x1 - x0, y1 - y0);
-  const steps = Math.max(1, Math.ceil(distance / Math.max(1, radius * 0.3)));
+  const steps = Math.max(1, Math.ceil(distance / Math.max(1, settings.radius * 0.3)));
   for (let step = 1; step <= steps; step++) {
     const t = step / steps;
-    paintHeightmapBrush(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+    paintHeightmapBrush(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, settings);
   }
 }
 
@@ -1723,11 +1854,12 @@ function paintRiverPixel(x, y, requestedIndex = state.currentRiverIndex) {
     ? riverBackgroundIndex(x, y)
     : Number(requestedIndex);
   if (!(Number.isInteger(next) && ((next >= 0 && next <= 11) || next === 254 || next === 255))) return;
-  const current = getRiverIndex(x, y);
-  if (current === next) return;
   const key = y * state.width + x;
-  if (!state.heightmapStrokeOriginals.has(key)) {
-    state.heightmapStrokeOriginals.set(key, current);
+  const current = state.riversIndexBuf[key];
+  if (current === next) return;
+  if (strokeOrigValues && strokeOrigValues[key] < 0) {
+    strokeOrigValues[key] = current;
+    strokeOrigIndices.push(key);
   }
   setRiverPixelRaw(x, y, next);
 }
@@ -3726,6 +3858,7 @@ function setMode(name) {
     stateEditorBar.classList.toggle('hidden', name !== 'state');
     stateEditorBar.setAttribute('aria-hidden', name !== 'state' ? 'true' : 'false');
   }
+  invalidateCanvasAreaRect();
   // 인접 모드 진입 시 영구 선/목록 자동 로드
   if (name === 'adjacency' && window.AdjMode && typeof window.AdjMode.enter === 'function') {
     window.AdjMode.enter();
@@ -3806,6 +3939,9 @@ function setMode(name) {
     state.regionImageData = null;
     state.regionImageDirty = true;
   }
+  if (name !== 'heightmap' && name !== 'rivers') {
+    releaseStrokeOrigBuffer();
+  }
   scheduleSelectionOverlayRender();
   const hideProtect = ['move', 'terrain', 'rivers', 'supply'].includes(name);
   protectCanvas.style.display = hideProtect ? 'none' : 'block';
@@ -3854,29 +3990,73 @@ function _pinSvg(kind) {
 }
 
 const markerSvg = $('#marker-svg');
+let markerDataRevision = 0;
+let markerRenderedRev = -1;
+let markerAnchorZoom = -1;
+let markerAnchorPanX = 0;
+let markerAnchorPanY = 0;
+let markerPanGroupEl = null;
+let markerRenderedEmpty = false;
 
 function renderMarkers() {
   // 모든 마커를 SVG로 다시 그림. 화면 좌표 = (이미지 좌표 × zoom + pan).
   if (!markerSvg) return;
 
+  const hasMarkers = Boolean(
+    (state.xcrossings && state.xcrossings.length > 0) ||
+    (state.onePxCoords && state.onePxCoords.length > 0) ||
+    (state.exclaveGroups && state.exclaveGroups.length > 0)
+  );
+
+  if (!hasMarkers) {
+    if (!markerRenderedEmpty) {
+      markerSvg.innerHTML = '';
+      markerPanGroupEl = null;
+      markerRenderedEmpty = true;
+      markerRenderedRev = markerDataRevision;
+    }
+    if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
+      window.AdjMode.render();
+    }
+    return;
+  }
+
   const z = state.zoom;
   const px0 = state.panX;
   const py0 = state.panY;
 
+  // 순수 팬(Pan) 중 앵커 여백(260px) 이내면 SVG DOM 재구축 없이 그룹 translate만 갱신
+  if (!markerRenderedEmpty &&
+      markerPanGroupEl &&
+      markerRenderedRev === markerDataRevision &&
+      markerAnchorZoom === z &&
+      Math.abs(px0 - markerAnchorPanX) <= 260 &&
+      Math.abs(py0 - markerAnchorPanY) <= 260) {
+    const dx = px0 - markerAnchorPanX;
+    const dy = py0 - markerAnchorPanY;
+    markerPanGroupEl.setAttribute('transform', `translate(${dx.toFixed(1)}, ${dy.toFixed(1)})`);
+    if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
+      window.AdjMode.render();
+    }
+    return;
+  }
+
   // 핀 끝점이 마커 위치에 오도록 translate 보정
-  // 핀 사이즈는 화면 픽셀 28×38 (가독성 + 클러터 균형)
   const PIN_W = 28;
   const PIN_H = 38;
-  const offsetX = -PIN_W / 2;        // 핀 중앙 가로 보정
-  const offsetY = -PIN_H;            // 핀 끝점이 마커 좌표에 오도록 상단 띄움
+  const offsetX = -PIN_W / 2;
+  const offsetY = -PIN_H;
+  const areaRect = getCanvasAreaRect();
+  const viewW = areaRect.width || 1440;
+  const viewH = areaRect.height || 1000;
+  const cullMargin = 320;
 
   const parts = [];
 
   function pushPin(imgX, imgY, kind) {
     const sx = imgX * z + px0;
     const sy = imgY * z + py0;
-    // 화면 밖이면 그리지 않음 (성능 + 클러터)
-    if (sx < -50 || sy < -50 || sx > markerSvg.clientWidth + 50 || sy > markerSvg.clientHeight + 50) return;
+    if (sx < -cullMargin || sy < -cullMargin || sx > viewW + cullMargin || sy > viewH + cullMargin) return;
     parts.push(
       `<svg x="${(sx + offsetX).toFixed(1)}" y="${(sy + offsetY).toFixed(1)}" ` +
       `width="${PIN_W}" height="${PIN_H}" viewBox="0 0 ${PIN_VIEWBOX_W} ${PIN_VIEWBOX_H}" ` +
@@ -3884,20 +4064,16 @@ function renderMarkers() {
     );
   }
 
-  // X-crossing: 좌표는 2x2 좌상단 → 마커 위치는 (x+1, y+1)
   if (state.xcrossings) {
     for (const [x, y] of state.xcrossings) {
       pushPin(x + 1, y + 1, 'xcross');
     }
   }
-  // One-pixel
   if (state.onePxCoords) {
     for (const [x, y] of state.onePxCoords) {
       pushPin(x + 0.5, y + 0.5, 'onepx');
     }
   }
-  // Exclave: 픽셀 수가 많을 수 있으므로 컴포넌트별 대표 1픽셀만 핀으로 표시.
-  // (각 exclave 마다 첫 픽셀)
   if (state.exclaveGroups && state.exclaveGroups.length > 0) {
     for (const grp of state.exclaveGroups) {
       if (grp.pixels && grp.pixels.length > 0) {
@@ -3907,10 +4083,15 @@ function renderMarkers() {
     }
   }
 
-  markerSvg.innerHTML = parts.join('');
+  markerSvg.innerHTML = `<g id="marker-pan-group">${parts.join('')}</g>`;
+  markerPanGroupEl = markerSvg.firstElementChild;
+  markerRenderedEmpty = false;
+  markerRenderedRev = markerDataRevision;
+  markerAnchorZoom = z;
+  markerAnchorPanX = px0;
+  markerAnchorPanY = py0;
 
-  // 인접 모드 마커도 같이 동기화 (zoom/pan 변경 시)
-  if (window.AdjMode && typeof window.AdjMode.render === 'function') {
+  if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
     window.AdjMode.render();
   }
 }
@@ -4004,6 +4185,7 @@ function refreshProtectOverlay() {
 
 function setXcrossings(coords) {
   state.xcrossings = coords || [];
+  markerDataRevision++;
   const badge = $('#xcount-badge');
   const clearBtn = $('#btn-check-xcross-clear');
   if (badge) {
@@ -4030,6 +4212,7 @@ state.onePxCoords = [];
 
 function setOnePxMarkers(coords) {
   state.onePxCoords = coords || [];
+  markerDataRevision++;
   const badge = $('#onepx-badge');
   const clearBtn = $('#btn-check-onepx-clear');
   if (badge) {
@@ -4078,6 +4261,7 @@ state.exclaveGroups = [];   // [{rgb, size, pixels: [[x,y],...]}, ...]
 function setExclaveMarkers(exclaves) {
   // exclaves: [{rgb, size, pixels: [[x,y],...]}, ...]
   state.exclaveGroups = exclaves || [];
+  markerDataRevision++;
   const badge = $('#exclave-badge');
   if (badge) {
     if (state.exclaveGroups.length > 0) {
@@ -4094,6 +4278,7 @@ function setExclaveMarkers(exclaves) {
 
 function clearExclaveMarkers() {
   state.exclaveGroups = [];
+  markerDataRevision++;
   const badge = $('#exclave-badge');
   if (badge) badge.hidden = true;
   renderMarkers();
@@ -5260,6 +5445,7 @@ function onMouseDown(e) {
   // 일회성 시각 알림이라 "다시 작업하려면 한 번 클릭"이 자연스럽다.
   if (state.exclaveGroups && state.exclaveGroups.length > 0) {
     state.exclaveGroups = [];
+    markerDataRevision++;
     const badge = $('#exclave-badge');
     if (badge) badge.hidden = true;
     renderMarkers();
@@ -5318,7 +5504,7 @@ function onMouseDown(e) {
       }
       state.brushDown = true;
       state.activeStrokeKind = 'heightmap';
-      state.heightmapStrokeOriginals = new Map();
+      ensureStrokeOrigBuffer();
       state.lastPaintX = x + 0.5;
       state.lastPaintY = y + 0.5;
       paintHeightmapBrush(x + 0.5, y + 0.5);
@@ -5337,7 +5523,7 @@ function onMouseDown(e) {
       }
       state.brushDown = true;
       state.activeStrokeKind = 'rivers';
-      state.heightmapStrokeOriginals = new Map();
+      ensureStrokeOrigBuffer();
       state.lastPaintX = x;
       state.lastPaintY = y;
       paintRiverPixel(x, y);
@@ -5411,6 +5597,64 @@ function onMouseDown(e) {
   }
 }
 
+let lastHoverPx = -2;
+let lastHoverPy = -2;
+let lastHoverMode = '';
+
+function updateCursorReadout(px, py) {
+  if (!state.brushDown &&
+      px === lastHoverPx && py === lastHoverPy && state.mode === lastHoverMode) {
+    return;
+  }
+  lastHoverPx = px;
+  lastHoverPy = py;
+  lastHoverMode = state.mode;
+
+  if (px >= 0 && py >= 0 && px < state.width && py < state.height) {
+    const off = (py * state.width + px) * 4;
+    const buf = state.pixelBuf;
+    const r = buf[off], g = buf[off + 1], b = buf[off + 2];
+    if (state.mode === 'move') {
+      const provinceId = provinceIdAtPixel(px, py);
+      cursorInfoEl.textContent = provinceId === null
+        ? `(${px}, ${py})  invalid (0,0,0)`
+        : `(${px}, ${py})  프로빈스 ${provinceId}` +
+          (state.provinceMoveSelectedIds.has(provinceId) ? ' · 선택됨' : '');
+    } else if (state.mode === 'state' || state.mode === 'region') {
+      const provinceId = provinceIdAtPixel(px, py) ?? undefined;
+      const areaId = provinceId === undefined
+        ? undefined
+        : (state.mode === 'state'
+          ? state.assignments.get(provinceId)
+          : state.regionAssignments.get(provinceId));
+      const areaLabel = state.mode === 'state' ? '스테이트' : '전략구역';
+      cursorInfoEl.textContent = provinceId === undefined
+        ? `(${px}, ${py})  등록되지 않은 프로빈스`
+        : `(${px}, ${py})  프로빈스 ${provinceId} · ${areaLabel} ${areaId ?? '미할당'}`;
+    } else if (state.mode === 'heightmap' && state.heightmapEditable) {
+      const value = getHeightmapValue(px, py);
+      cursorInfoEl.textContent =
+        `(${px}, ${py})  높이 ${value} / ${(value / 10).toFixed(1)}`;
+    } else if (state.mode === 'rivers' && state.riversEditable) {
+      const index = getRiverIndex(px, py);
+      cursorInfoEl.textContent = `(${px}, ${py})  rivers.bmp #${index}`;
+    } else if (state.mode === 'terrain' && state.terrainEditable) {
+      const terrainIndex = getTerrainIndex(px, py);
+      cursorInfoEl.textContent =
+        `(${px}, ${py})  지형 #${terrainIndex} / 맵 RGB(${r}, ${g}, ${b})`;
+    } else if (state.mode === 'supply' && state.supplyEditable) {
+      const provinceId = provinceIdAtPixel(px, py);
+      cursorInfoEl.textContent = provinceId === null
+        ? `(${px}, ${py})  등록되지 않은 프로빈스`
+        : `(${px}, ${py})  프로빈스 ${provinceId} · 보급망 편집`;
+    } else {
+      cursorInfoEl.textContent = `(${px}, ${py})  RGB(${r}, ${g}, ${b})`;
+    }
+  } else if (cursorInfoEl.textContent !== '-') {
+    cursorInfoEl.textContent = '-';
+  }
+}
+
 function onMouseMove(e) {
   if (!state.loaded) return;
 
@@ -5447,68 +5691,38 @@ function onMouseMove(e) {
     return;
   }
   state.lastCursorXY = [px, py];
-  updateSupportBrushPreview(e.clientX, e.clientY);
-  if (px >= 0 && py >= 0 && px < state.width && py < state.height) {
-    const [r, g, b] = getPixel(px, py);
-    if (state.mode === 'move') {
-      const provinceId = provinceIdAtPixel(px, py);
-      $('#cursor-info').textContent = provinceId === null
-        ? `(${px}, ${py})  invalid (0,0,0)`
-        : `(${px}, ${py})  프로빈스 ${provinceId}` +
-          (state.provinceMoveSelectedIds.has(provinceId) ? ' · 선택됨' : '');
-    } else if (state.mode === 'state' || state.mode === 'region') {
-      const provinceId = state.rgbToProvinceId.get(`${r},${g},${b}`);
-      const areaId = provinceId === undefined
-        ? undefined
-        : (state.mode === 'state'
-          ? state.assignments.get(provinceId)
-          : state.regionAssignments.get(provinceId));
-      const areaLabel = state.mode === 'state' ? '스테이트' : '전략구역';
-      $('#cursor-info').textContent = provinceId === undefined
-        ? `(${px}, ${py})  등록되지 않은 프로빈스`
-        : `(${px}, ${py})  프로빈스 ${provinceId} · ${areaLabel} ${areaId ?? '미할당'}`;
-    } else if (state.mode === 'heightmap' && state.heightmapEditable) {
-      const value = getHeightmapValue(px, py);
-      $('#cursor-info').textContent =
-        `(${px}, ${py})  높이 ${value} / ${(value / 10).toFixed(1)}`;
-    } else if (state.mode === 'rivers' && state.riversEditable) {
-      const index = getRiverIndex(px, py);
-      $('#cursor-info').textContent = `(${px}, ${py})  rivers.bmp #${index}`;
-    } else if (state.mode === 'terrain' && state.terrainEditable) {
-      const terrainIndex = getTerrainIndex(px, py);
-      $('#cursor-info').textContent =
-        `(${px}, ${py})  지형 #${terrainIndex} / 맵 RGB(${r}, ${g}, ${b})`;
-    } else if (state.mode === 'supply' && state.supplyEditable) {
-      const provinceId = provinceIdAtPixel(px, py);
-      $('#cursor-info').textContent = provinceId === null
-        ? `(${px}, ${py})  등록되지 않은 프로빈스`
-        : `(${px}, ${py})  프로빈스 ${provinceId} · 보급망 편집`;
-    } else {
-      $('#cursor-info').textContent = `(${px}, ${py})  RGB(${r}, ${g}, ${b})`;
-    }
-  } else {
-    $('#cursor-info').textContent = '-';
+  if (state.mode === 'heightmap') {
+    updateSupportBrushPreview(e.clientX, e.clientY);
   }
 
   if (state.brushDown && px >= 0 && py >= 0 && px < state.width && py < state.height) {
     if (state.activeStrokeKind === 'heightmap') {
-      paintHeightmapLine(state.lastPaintX, state.lastPaintY, px + 0.5, py + 0.5);
-    } else if (state.activeStrokeKind === 'rivers') {
-      if (state.currentRiverIndex === 'erase' || Number(state.currentRiverIndex) >= 3) {
-        paintRiverOrthogonalLine(state.lastPaintX, state.lastPaintY, px, py);
+      const tx = px + 0.5, ty = py + 0.5;
+      if (tx !== state.lastPaintX || ty !== state.lastPaintY) {
+        paintHeightmapLine(state.lastPaintX, state.lastPaintY, tx, ty);
+        state.lastPaintX = tx;
+        state.lastPaintY = ty;
+        flushHeightmapCanvasDirty();
       }
-    } else if (state.activeStrokeKind === 'terrain') {
-      paintTerrainLine(state.lastPaintX, state.lastPaintY, px, py);
-    } else {
-      paintLine(state.lastPaintX, state.lastPaintY, px, py);
+    } else if (px !== state.lastPaintX || py !== state.lastPaintY) {
+      if (state.activeStrokeKind === 'rivers') {
+        if (state.currentRiverIndex === 'erase' || Number(state.currentRiverIndex) >= 3) {
+          paintRiverOrthogonalLine(state.lastPaintX, state.lastPaintY, px, py);
+          flushRiversCanvasDirty();
+        }
+      } else if (state.activeStrokeKind === 'terrain') {
+        paintTerrainLine(state.lastPaintX, state.lastPaintY, px, py);
+        flushTerrainCanvasDirty();
+      } else {
+        paintLine(state.lastPaintX, state.lastPaintY, px, py);
+        flushCanvasDirty();
+      }
+      state.lastPaintX = px;
+      state.lastPaintY = py;
     }
-    state.lastPaintX = state.activeStrokeKind === 'heightmap' ? px + 0.5 : px;
-    state.lastPaintY = state.activeStrokeKind === 'heightmap' ? py + 0.5 : py;
-    if (state.activeStrokeKind === 'heightmap') flushHeightmapCanvasDirty();
-    else if (state.activeStrokeKind === 'rivers') flushRiversCanvasDirty();
-    else if (state.activeStrokeKind === 'terrain') flushTerrainCanvasDirty();
-    else flushCanvasDirty();
+    lastHoverPx = -2;
   }
+  updateCursorReadout(px, py);
 }
 
 async function onMouseUp(e) {
@@ -5546,20 +5760,25 @@ async function onMouseUp(e) {
     const strokeKind = state.activeStrokeKind || 'province';
     state.activeStrokeKind = null;
     if (strokeKind === 'heightmap' || strokeKind === 'rivers') {
-      const originals = state.heightmapStrokeOriginals;
-      state.heightmapStrokeOriginals = new Map();
-      if (originals.size > 0) {
-        const oldChanges = [];
-        const newChanges = [];
-        for (const [offset, oldValue] of originals) {
-          const x = offset % state.width;
-          const y = Math.floor(offset / state.width);
-          const newValue = strokeKind === 'heightmap'
-            ? getHeightmapValue(x, y)
-            : getRiverIndex(x, y);
-          oldChanges.push([x, y, oldValue]);
-          newChanges.push([x, y, newValue]);
+      const count = strokeOrigIndices.length;
+      if (count > 0 && strokeOrigValues) {
+        const oldChanges = new Array(count);
+        const newChanges = new Array(count);
+        const w = state.width;
+        const srcBuf = strokeKind === 'heightmap'
+          ? state.heightmapValueBuf
+          : state.riversIndexBuf;
+        for (let i = 0; i < count; i++) {
+          const offset = strokeOrigIndices[i];
+          const oldValue = strokeOrigValues[offset];
+          strokeOrigValues[offset] = -1;
+          const x = offset % w;
+          const y = (offset / w) | 0;
+          const newValue = srcBuf[offset];
+          oldChanges[i] = [x, y, oldValue];
+          newChanges[i] = [x, y, newValue];
         }
+        strokeOrigIndices.length = 0;
         state.undoStack.push({ kind: strokeKind, changes: oldChanges });
         state.redoStack = [];
         updateUndoButtons();
@@ -5581,6 +5800,8 @@ async function onMouseUp(e) {
           console.error(`${strokeKind} backend sync failed`, err);
           setStatus(`${strokeKind} 변경을 백엔드에 반영하지 못했습니다.`);
         }
+      } else {
+        strokeOrigIndices.length = 0;
       }
       return;
     }
@@ -5703,10 +5924,10 @@ function onWheel(e) {
   if (e.target.closest('.map-panels')) return;
   if (!state.loaded) return;
   e.preventDefault();
-  // 커서 위치 기준 줌
-  const rect = canvas.getBoundingClientRect();
-  const cx = e.clientX - rect.left;
-  const cy = e.clientY - rect.top;
+  // 커서 위치 기준 줌 (캐시된 #canvas-area 기준 레이아웃 리플로우 0회)
+  const rect = getCanvasAreaRect();
+  const cx = e.clientX - rect.left - state.panX;
+  const cy = e.clientY - rect.top - state.panY;
   const oldZoom = state.zoom;
   const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
   let newZoom = oldZoom * factor;
@@ -6389,6 +6610,9 @@ async function applyLoadedMap(result) {
 
   state.lakeRgbSet = new Set((result.lakeRgbs || []).map(([r, g, b]) => rgbKey(r, g, b)));
   state.seaRgbSet = new Set((result.seaRgbs || []).map(([r, g, b]) => rgbKey(r, g, b)));
+  invalidateWaterRgbBitsets();
+  releaseStrokeOrigBuffer();
+  invalidateCanvasAreaRect();
 
   // 스테이트 색상/매핑 룩업 테이블
   state.countryColors = new Map(Object.entries(result.countryColors || {}));
@@ -6975,6 +7199,7 @@ async function onSaveConfirm() {
       state.regionAssignments = new Map(r.regionAssignments);
     }
     if (state.mode === 'buildings') await buildingEditor.setActive(true);
+    invalidateWaterRgbBitsets();
     invalidatePixelProvinceIdBuffer();
     provinceIdOverlay.invalidate();
     provinceIdOverlay.schedule();
@@ -7688,9 +7913,14 @@ window.addEventListener('pywebviewready', () => {
   $('#canvas-area').addEventListener('wheel', onWheel, { passive: false });
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', () => {
+    invalidateCanvasAreaRect();
     scheduleProvinceBorderRender();
     scheduleSelectionOverlayRender();
   });
+  window.addEventListener('scroll', invalidateCanvasAreaRect, { passive: true });
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(invalidateCanvasAreaRect).observe(canvasAreaEl);
+  }
   provinceBorderCanvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     provinceBorderRenderer = null;
