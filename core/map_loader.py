@@ -7,15 +7,15 @@ provinces.bmp는 NumPy 배열로 메모리에 보관하고
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
+import math
 import os
 import re
 from typing import Optional
 
 import numpy as np
 from PIL import Image
-from .state_ownership import parse_state_owner
-from .state_properties import parse_state_impassable
 
 from .definitions import (
     MapPaths,
@@ -194,17 +194,120 @@ def encode_image_to_png_base64(arr: np.ndarray) -> str:
     return f"data:image/png;base64,{encoded}"
 
 
-def encode_terrain_layer_png_base64(path: str) -> str | None:
-    """terrain.bmp를 팔레트 적용한 RGB PNG로 인코딩.
+def _extract_palette_256(img: Image.Image) -> Optional[list[list[int]]]:
+    if img.mode != "P":
+        return None
+    raw = list(img.getpalette() or [])
+    raw.extend([0] * (768 - len(raw)))
+    return [
+        [int(raw[i]), int(raw[i + 1]), int(raw[i + 2])]
+        for i in range(0, 768, 3)
+    ]
 
-    P-mode 그대로 PNG로 저장하면 RGB가 아니라 인덱스 그레이스케일로 보일 수 있어,
-    명시적으로 RGB로 변환해 색이 정확히 살아나도록 한다.
-    """
+
+def load_terrain_bundle(
+    path: str, expected_shape: tuple[int, int]
+) -> tuple[
+    Optional[np.ndarray],
+    Optional[list[list[int]]],
+    bool,
+    Optional[str],
+    Optional[str],
+    set[int],
+]:
+    """terrain.bmp를 단 한 번만 열어 배열·팔레트·오버레이 PNG·인덱스 PNG를 모두 생성."""
+    if not os.path.isfile(path):
+        return None, None, False, None, None, set()
+    with Image.open(path) as source:
+        color_buf = io.BytesIO()
+        if source.mode == "P":
+            arr = np.array(source, dtype=np.uint8)
+            palette = _extract_palette_256(source)
+            # 8-bit PLTE 팔레트 PNG 그대로 저장 — 24bit RGB 확장 대비 3배 빠르고 색상은 100% 동일
+            source.save(color_buf, format="PNG", compress_level=1)
+        else:
+            rgb_img = source if source.mode == "RGB" else source.convert("RGB")
+            arr = np.array(rgb_img, dtype=np.uint8)
+            palette = None
+            rgb_img.save(color_buf, format="PNG", compress_level=1)
+        terrain_data_url = (
+            f"data:image/png;base64,{base64.b64encode(color_buf.getvalue()).decode('ascii')}"
+        )
+
+    editable = (
+        arr.ndim == 2
+        and palette is not None
+        and arr.shape[:2] == expected_shape
+    )
+    if editable:
+        index_data_url = encode_image_to_png_base64(arr)
+        counts = np.bincount(arr.ravel(), minlength=256)
+        used_indices = set(np.flatnonzero(counts).tolist())
+    else:
+        index_data_url = None
+        used_indices = set()
+    return arr, palette, editable, terrain_data_url, index_data_url, used_indices
+
+
+def load_rivers_bundle(
+    path: str, expected_shape: tuple[int, int]
+) -> tuple[
+    Optional[np.ndarray],
+    Optional[list[list[int]]],
+    bool,
+    Optional[str],
+    Optional[str],
+]:
+    """rivers.bmp를 단 한 번만 열어 인덱스 배열·팔레트·투명 오버레이 PNG·인덱스 PNG를 생성."""
+    if not os.path.isfile(path):
+        return None, None, False, None, None
+    with Image.open(path) as source:
+        buf = io.BytesIO()
+        if source.mode == "P":
+            arr: Optional[np.ndarray] = np.array(source, dtype=np.uint8)
+            palette = _extract_palette_256(source)
+            if palette is not None:
+                # 8-bit 팔레트 tRNS 알파 청크(256B)로 땅(255,255,255)/바다(122,122,122)만 투명화
+                trans = bytes(
+                    0 if (c[0] == 255 and c[1] == 255 and c[2] == 255)
+                    or (c[0] == 122 and c[1] == 122 and c[2] == 122)
+                    else 255
+                    for c in palette
+                )
+                source.save(buf, format="PNG", compress_level=1, transparency=trans)
+                rivers_data_url = (
+                    f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+                )
+                editable = arr.ndim == 2 and arr.shape[:2] == expected_shape
+                index_data_url = encode_image_to_png_base64(arr) if editable else None
+                return arr, palette, editable, rivers_data_url, index_data_url
+        else:
+            arr = None
+            palette = None
+        rgb = np.array(source.convert("RGB"), dtype=np.uint8)
+
+    h, w = rgb.shape[:2]
+    is_land = (rgb[..., 0] == 255) & (rgb[..., 1] == 255) & (rgb[..., 2] == 255)
+    is_sea = (rgb[..., 0] == 122) & (rgb[..., 1] == 122) & (rgb[..., 2] == 122)
+    alpha = np.where(is_land | is_sea, 0, 255).astype(np.uint8)
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[..., 0:3] = rgb
+    rgba[..., 3] = alpha
+    out_img = Image.fromarray(rgba, mode="RGBA")
+    out_img.save(buf, format="PNG", compress_level=1)
+    rivers_data_url = (
+        f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    )
+    return arr, palette, False, rivers_data_url, None
+
+
+def encode_terrain_layer_png_base64(path: str) -> str | None:
+    """terrain.bmp를 컬러 PNG로 인코딩 (P 모드는 8비트 PLTE 팔레트 유지)."""
     if not os.path.isfile(path):
         return None
     try:
         with Image.open(path) as source:
-            img = source if source.mode == "RGB" else source.convert("RGB")
+            img = source if source.mode in ("P", "RGB") else source.convert("RGB")
             buf = io.BytesIO()
             img.save(buf, format="PNG", compress_level=1)
         return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
@@ -213,37 +316,32 @@ def encode_terrain_layer_png_base64(path: str) -> str | None:
 
 
 def encode_rivers_layer_png_base64(path: str) -> str | None:
-    """rivers.bmp를 RGBA PNG로 인코딩하면서 흰색(땅)/회색(바다)을 완전 투명 처리.
-
-    HOI4 rivers.bmp 팔레트:
-      - (255, 255, 255) 흰색 = 땅 (강 없음)
-      - (122, 122, 122) 회색 = 바다 (강 없음)
-      - 그 외 = 강 (각종 파랑, 강 발원지/하구 마커 등)
-
-    프론트엔드에서 알파 블렌딩으로 자연스럽게 강만 보이도록 한다.
-    """
+    """rivers.bmp를 흰색(땅)/회색(바다) 완전 투명 처리한 PNG로 인코딩."""
     if not os.path.isfile(path):
         return None
     try:
         with Image.open(path) as source:
+            buf = io.BytesIO()
+            if source.mode == "P":
+                palette = _extract_palette_256(source)
+                if palette is not None:
+                    trans = bytes(
+                        0 if (c[0] == 255 and c[1] == 255 and c[2] == 255)
+                        or (c[0] == 122 and c[1] == 122 and c[2] == 122)
+                        else 255
+                        for c in palette
+                    )
+                    source.save(buf, format="PNG", compress_level=1, transparency=trans)
+                    return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
             rgb = np.array(source.convert("RGB"), dtype=np.uint8)
         h, w = rgb.shape[:2]
-
-        # 알파 채널: 흰색/회색은 0(투명), 나머지는 255(불투명)
-        is_land = (
-            (rgb[..., 0] == 255) & (rgb[..., 1] == 255) & (rgb[..., 2] == 255)
-        )
-        is_sea = (
-            (rgb[..., 0] == 122) & (rgb[..., 1] == 122) & (rgb[..., 2] == 122)
-        )
+        is_land = (rgb[..., 0] == 255) & (rgb[..., 1] == 255) & (rgb[..., 2] == 255)
+        is_sea = (rgb[..., 0] == 122) & (rgb[..., 1] == 122) & (rgb[..., 2] == 122)
         alpha = np.where(is_land | is_sea, 0, 255).astype(np.uint8)
-
         rgba = np.empty((h, w, 4), dtype=np.uint8)
         rgba[..., 0:3] = rgb
         rgba[..., 3] = alpha
-
         out_img = Image.fromarray(rgba, mode="RGBA")
-        buf = io.BytesIO()
         out_img.save(buf, format="PNG", compress_level=1)
         return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
     except Exception:
@@ -282,56 +380,30 @@ def load_continent_txt(path: str) -> list[str]:
     return [w for w in re.split(r"\s+", body.strip()) if w]
 
 
-def load_terrain_categories(common_terrain_dir: str) -> list[TerrainCategory]:
-    """common/terrain/*.txt에서 지형 카테고리 정의를 읽는다.
-
-    완전한 PDX script 파서는 아니고, 우리에게 필요한 (name, color, is_water)만 뽑는다.
-    """
-    if not os.path.isdir(common_terrain_dir):
-        return []
-
-    categories: list[TerrainCategory] = []
-    seen: set[str] = set()
-
-    for fname in sorted(os.listdir(common_terrain_dir)):
-        if not fname.endswith(".txt"):
-            continue
-        text = _read_text(os.path.join(common_terrain_dir, fname))
-        # 주석 제거
-        text = re.sub(r"#.*", "", text)
-        # 'categories = { ... }' 블록 내부만 본다
-        cat_match = re.search(r"categories\s*=\s*\{(.*)\}\s*$", text, re.DOTALL)
-        if not cat_match:
-            continue
-        body = cat_match.group(1)
-
-        # 각 카테고리 = "name = { ... }"
-        # 중첩 블록을 다루려면 한 줄씩 스캔해야 한다.
-        for cat_name, cat_body in _iter_top_level_blocks(body):
-            if cat_name in seen:
+def _parse_terrain_categories_from_files(file_paths: list[str]) -> list[TerrainCategory]:
+    categories_by_name: dict[str, TerrainCategory] = {}
+    order: list[str] = []
+    for fpath in file_paths:
+        text = re.sub(r"#.*", "", _read_text(fpath))
+        for top_name, top_body in _iter_top_level_blocks(text):
+            if top_name != "categories":
                 continue
-            seen.add(cat_name)
-            color = _extract_color(cat_body)
-            is_water = bool(re.search(r"is_water\s*=\s*yes", cat_body))
-            naval = bool(re.search(r"naval_terrain\s*=\s*yes", cat_body))
-            categories.append(TerrainCategory(
-                name=cat_name, color=color, is_water=is_water, naval_terrain=naval
-            ))
+            for cat_name, cat_body in _iter_top_level_blocks(top_body):
+                color = _extract_color(cat_body)
+                is_water = bool(re.search(r"is_water\s*=\s*yes", cat_body))
+                naval = bool(re.search(r"naval_terrain\s*=\s*yes", cat_body))
+                if cat_name not in categories_by_name:
+                    order.append(cat_name)
+                categories_by_name[cat_name] = TerrainCategory(
+                    name=cat_name, color=color, is_water=is_water, naval_terrain=naval
+                )
+    return [categories_by_name[name] for name in order]
 
-    return categories
 
-
-def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str]:
-    """Map terrain.bmp palette indices to graphical terrain ``type`` names."""
-    if not os.path.isdir(common_terrain_dir):
-        return {}
+def _parse_graphical_terrain_index_names_from_files(file_paths: list[str]) -> dict[int, str]:
     names_by_index: dict[int, list[str]] = {}
-    for filename in sorted(os.listdir(common_terrain_dir)):
-        if not filename.endswith(".txt"):
-            continue
-        text = re.sub(
-            r"#.*", "", _read_text(os.path.join(common_terrain_dir, filename))
-        )
+    for fpath in file_paths:
+        text = re.sub(r"#.*", "", _read_text(fpath))
         for top_name, top_body in _iter_top_level_blocks(text):
             if top_name != "terrain":
                 continue
@@ -358,38 +430,260 @@ def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str
     }
 
 
+def load_terrain_categories(common_terrain_dir: str) -> list[TerrainCategory]:
+    """common/terrain/*.txt에서 지형 카테고리 정의를 읽는다."""
+    if not os.path.isdir(common_terrain_dir):
+        return []
+    files = [
+        os.path.join(common_terrain_dir, fname)
+        for fname in sorted(os.listdir(common_terrain_dir))
+        if fname.endswith(".txt")
+    ]
+    return _parse_terrain_categories_from_files(files)
+
+
+def load_graphical_terrain_index_names(common_terrain_dir: str) -> dict[int, str]:
+    """Map terrain.bmp palette indices to graphical terrain ``type`` names."""
+    if not os.path.isdir(common_terrain_dir):
+        return {}
+    files = [
+        os.path.join(common_terrain_dir, fname)
+        for fname in sorted(os.listdir(common_terrain_dir))
+        if fname.endswith(".txt")
+    ]
+    return _parse_graphical_terrain_index_names_from_files(files)
+
+
+def _mod_replaces_common_terrain(mod_root: str) -> bool:
+    if not mod_root:
+        return False
+    candidates = [os.path.join(mod_root, "descriptor.mod")]
+    norm_root = os.path.normpath(mod_root)
+    parent = os.path.dirname(norm_root)
+    base = os.path.basename(norm_root)
+    if parent and base:
+        candidates.append(os.path.join(parent, f"{base}.mod"))
+    for desc_path in candidates:
+        if not os.path.isfile(desc_path):
+            continue
+        text = re.sub(r"#.*", "", _read_text(desc_path))
+        for raw_path in re.findall(r'replace_path\s*=\s*"([^"]+)"', text):
+            cleaned = raw_path.replace("\\", "/").strip("/").lower()
+            if cleaned in ("common", "common/terrain"):
+                return True
+    return False
+
+
+def load_effective_terrain_definitions(
+    common_terrain_dir: str,
+    mod_root: str = "",
+    fallback_game_root: str = "",
+) -> tuple[list[TerrainCategory], dict[int, str]]:
+    """모드 common/terrain과 바닐라 폴백을 결합해 카테고리 목록과 팔레트 인덱스 매핑을 반환."""
+    effective_by_filename: dict[str, str] = {}
+    if fallback_game_root and not _mod_replaces_common_terrain(mod_root):
+        vanilla_dir = os.path.join(fallback_game_root, "common", "terrain")
+        if os.path.isdir(vanilla_dir):
+            for fname in sorted(os.listdir(vanilla_dir)):
+                if fname.endswith(".txt"):
+                    effective_by_filename[fname.lower()] = os.path.join(vanilla_dir, fname)
+    if os.path.isdir(common_terrain_dir):
+        for fname in sorted(os.listdir(common_terrain_dir)):
+            if fname.endswith(".txt"):
+                effective_by_filename[fname.lower()] = os.path.join(common_terrain_dir, fname)
+    ordered_files = [effective_by_filename[k] for k in sorted(effective_by_filename.keys())]
+    if not ordered_files:
+        return [], {}
+    return (
+        _parse_terrain_categories_from_files(ordered_files),
+        _parse_graphical_terrain_index_names_from_files(ordered_files),
+    )
+
+
+_STATE_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|#[^\r\n]*|[{}=]|[^\s{}=#"]+')
+_OWNER_TAG_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _unquote_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        return token[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return token
+
+
+def _skip_brace_block(tokens: list[str], index: int) -> int:
+    depth = 1
+    n = len(tokens)
+    while index < n and depth > 0:
+        tok = tokens[index]
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+        index += 1
+    return index
+
+
+def parse_state_text(text: str, file_path: str = "") -> Optional[StateInfo]:
+    """단일 패스 토큰 스캔으로 스테이트 메타데이터(id/name/provinces/owner/impassable/VP)를 추출."""
+    tokens = [
+        m.group(0)
+        for m in _STATE_TOKEN_RE.finditer(text.lstrip("\ufeff"))
+        if m.group(0)[0] != "#"
+    ]
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if i + 2 < n and tokens[i + 1] == "=":
+            top_key = _unquote_token(tok)
+            top_val = tokens[i + 2]
+            if top_val == "{":
+                if top_key != "state":
+                    i = _skip_brace_block(tokens, i + 3)
+                    continue
+                i += 3
+                state_id: Optional[int] = None
+                state_name: Optional[str] = None
+                province_ids: list[int] = []
+                owner: Optional[str] = None
+                impassable = False
+                victory_points: list[tuple[int, float]] = []
+
+                while i < n:
+                    stok = tokens[i]
+                    if stok == "}":
+                        i += 1
+                        break
+                    if i + 2 < n and tokens[i + 1] == "=":
+                        key = _unquote_token(stok)
+                        val = tokens[i + 2]
+                        if val == "{":
+                            if key == "provinces":
+                                j = i + 3
+                                depth = 1
+                                while j < n and depth > 0:
+                                    ptok = tokens[j]
+                                    if ptok == "{":
+                                        depth += 1
+                                    elif ptok == "}":
+                                        depth -= 1
+                                    elif depth == 1:
+                                        s = _unquote_token(ptok)
+                                        if s.isdigit():
+                                            province_ids.append(int(s))
+                                    j += 1
+                                i = j
+                            elif key == "history":
+                                j = i + 3
+                                while j < n:
+                                    htok = tokens[j]
+                                    if htok == "}":
+                                        j += 1
+                                        break
+                                    if j + 2 < n and tokens[j + 1] == "=":
+                                        hkey = _unquote_token(htok)
+                                        hval = tokens[j + 2]
+                                        if hval == "{":
+                                            if hkey == "victory_points":
+                                                k = j + 3
+                                                vdepth = 1
+                                                vp_items: list[str] = []
+                                                valid_vp = True
+                                                while k < n and vdepth > 0:
+                                                    vtok = tokens[k]
+                                                    if vtok == "{":
+                                                        vdepth += 1
+                                                        valid_vp = False
+                                                    elif vtok == "}":
+                                                        vdepth -= 1
+                                                    elif vtok == "=":
+                                                        valid_vp = False
+                                                    else:
+                                                        vp_items.append(_unquote_token(vtok))
+                                                    k += 1
+                                                if valid_vp and len(vp_items) == 2:
+                                                    try:
+                                                        pid = int(vp_items[0])
+                                                        vval = float(vp_items[1])
+                                                        if pid > 0 and math.isfinite(vval) and vval >= 0:
+                                                            victory_points.append((pid, vval))
+                                                    except ValueError:
+                                                        pass
+                                                j = k
+                                            else:
+                                                j = _skip_brace_block(tokens, j + 3)
+                                        else:
+                                            if hkey == "owner":
+                                                tag = _unquote_token(hval)
+                                                owner = tag if _OWNER_TAG_RE.fullmatch(tag) else None
+                                            j += 3
+                                    elif htok == "{":
+                                        j = _skip_brace_block(tokens, j + 1)
+                                    else:
+                                        j += 1
+                                i = j
+                            else:
+                                i = _skip_brace_block(tokens, i + 3)
+                        else:
+                            sval = _unquote_token(val)
+                            if key == "id" and state_id is None:
+                                try:
+                                    state_id = int(sval)
+                                except ValueError:
+                                    pass
+                            elif key == "name" and state_name is None:
+                                state_name = sval
+                            elif key == "impassable":
+                                impassable = sval == "yes"
+                            i += 3
+                    elif stok == "{":
+                        i = _skip_brace_block(tokens, i + 1)
+                    else:
+                        i += 1
+
+                if state_id is not None:
+                    return StateInfo(
+                        id=state_id,
+                        file_path=file_path,
+                        name=state_name if state_name else f"STATE_{state_id}",
+                        province_ids=province_ids,
+                        owner=owner,
+                        impassable=impassable,
+                        victory_points=victory_points,
+                    )
+            else:
+                i += 3
+        elif tok == "{":
+            i = _skip_brace_block(tokens, i + 1)
+        else:
+            i += 1
+    return None
+
+
+def _load_one_state_file(path: str) -> Optional[StateInfo]:
+    return parse_state_text(_read_text(path), file_path=path)
+
+
 def load_state_files(states_dir: str) -> list[StateInfo]:
-    """history/states/*.txt 파일들을 가볍게 파싱."""
+    """history/states/*.txt 파일들을 단일 패스 + 병렬 I/O로 빠르게 파싱."""
     if not os.path.isdir(states_dir):
         return []
 
-    states: list[StateInfo] = []
-    for fname in sorted(os.listdir(states_dir)):
-        if not fname.endswith(".txt"):
-            continue
-        path = os.path.join(states_dir, fname)
-        text = _read_text(path)
-        # 주석 제거
-        clean = re.sub(r"#.*", "", text)
-        id_match = re.search(r"\bid\s*=\s*(\d+)", clean)
-        name_match = re.search(r'\bname\s*=\s*"([^"]+)"', clean)
-        prov_match = re.search(
-            r"provinces\s*=\s*\{([^}]*)\}", clean, re.DOTALL
-        )
-        if not id_match:
-            continue
-        province_ids: list[int] = []
-        if prov_match:
-            province_ids = [int(t) for t in re.findall(r"\d+", prov_match.group(1))]
-        states.append(StateInfo(
-            id=int(id_match.group(1)),
-            file_path=path,
-            name=name_match.group(1) if name_match else f"STATE_{id_match.group(1)}",
-            province_ids=province_ids,
-            owner=parse_state_owner(text),
-            impassable=parse_state_impassable(text),
-        ))
-    return states
+    paths = [
+        os.path.join(states_dir, fname)
+        for fname in sorted(os.listdir(states_dir))
+        if fname.endswith(".txt")
+    ]
+    if not paths:
+        return []
+
+    if len(paths) > 16:
+        workers = min(16, (os.cpu_count() or 4) * 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parsed = list(pool.map(_load_one_state_file, paths))
+    else:
+        parsed = [_load_one_state_file(p) for p in paths]
+    return [item for item in parsed if item is not None]
 
 
 def load_state_category_names(state_category_dir: str) -> list[str]:
@@ -430,33 +724,47 @@ def _load_common_definition_names(
     return sorted(names)
 
 
+def _load_one_strategic_region(path: str) -> Optional[StrategicRegionInfo]:
+    text = _read_text(path)
+    clean = re.sub(r"#[^\r\n]*", "", text)
+    id_match = re.search(r"\bid\s*=\s*(\d+)", clean)
+    if not id_match:
+        return None
+    name_match = re.search(r'\bname\s*=\s*"([^"]+)"', clean)
+    prov_match = re.search(r"provinces\s*=\s*\{([^}]*)\}", clean, re.DOTALL)
+    province_ids = (
+        [int(t) for t in re.findall(r"\d+", prov_match.group(1))]
+        if prov_match else []
+    )
+    sid = int(id_match.group(1))
+    return StrategicRegionInfo(
+        id=sid,
+        file_path=path,
+        name=name_match.group(1) if name_match else f"STRATEGICREGION_{sid}",
+        province_ids=province_ids,
+    )
+
+
 def load_strategic_regions(regions_dir: str) -> list[StrategicRegionInfo]:
-    """strategicregions/*.txt 가벼운 파싱."""
+    """strategicregions/*.txt 병렬 파싱."""
     if not os.path.isdir(regions_dir):
         return []
 
-    regions: list[StrategicRegionInfo] = []
-    for fname in sorted(os.listdir(regions_dir)):
-        if not fname.endswith(".txt"):
-            continue
-        path = os.path.join(regions_dir, fname)
-        text = _read_text(path)
-        clean = re.sub(r"#.*", "", text)
-        id_match = re.search(r"\bid\s*=\s*(\d+)", clean)
-        name_match = re.search(r'\bname\s*=\s*"([^"]+)"', clean)
-        prov_match = re.search(r"provinces\s*=\s*\{([^}]*)\}", clean, re.DOTALL)
-        if not id_match:
-            continue
-        province_ids: list[int] = []
-        if prov_match:
-            province_ids = [int(t) for t in re.findall(r"\d+", prov_match.group(1))]
-        regions.append(StrategicRegionInfo(
-            id=int(id_match.group(1)),
-            file_path=path,
-            name=name_match.group(1) if name_match else f"STRATEGICREGION_{id_match.group(1)}",
-            province_ids=province_ids,
-        ))
-    return regions
+    paths = [
+        os.path.join(regions_dir, fname)
+        for fname in sorted(os.listdir(regions_dir))
+        if fname.endswith(".txt")
+    ]
+    if not paths:
+        return []
+
+    if len(paths) > 16:
+        workers = min(16, (os.cpu_count() or 4) * 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parsed = list(pool.map(_load_one_strategic_region, paths))
+    else:
+        parsed = [_load_one_strategic_region(p) for p in paths]
+    return [item for item in parsed if item is not None]
 
 
 # ---------- 내부 헬퍼 ----------

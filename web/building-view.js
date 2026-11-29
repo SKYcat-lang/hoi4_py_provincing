@@ -74,12 +74,63 @@ class BuildingView {
 
   updateSelection() {
     const state = this.state();
-    this.mask.width = state.width; this.mask.height = state.height;
     if (this.models.terrain) this.models.terrain.selectionDirty = true;
-    if (!state.loaded || !this.provinces().size) return this.schedule();
-    const colors = new Set([...this.provinces()].map(id => state.provinceRgbById.get(id))
+    const selectedIds = this.provinces();
+    if (!state.loaded || !selectedIds.size) {
+      this.mask.width = 0; this.mask.height = 0;
+      return this.schedule();
+    }
+    if (this.mask.width !== state.width || this.mask.height !== state.height) {
+      this.mask.width = state.width; this.mask.height = state.height;
+    }
+    const context = this.mask.getContext('2d');
+    context.clearRect(0, 0, state.width, state.height);
+
+    const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+    const highlight32 = isLE
+      ? (((110 << 24) | (115 << 16) | (220 << 8) | 255) >>> 0)
+      : (((255 << 24) | (220 << 16) | (115 << 8) | 110) >>> 0);
+
+    if (typeof ensurePixelProvinceIdBuffer === 'function' &&
+        typeof ensureProvincePixelBounds === 'function') {
+      const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+      const boundsData = ensureProvincePixelBounds();
+      const flags = new Uint8Array(maxPid + 1);
+      let uMinX = state.width, uMinY = state.height, uMaxX = -1, uMaxY = -1;
+      for (const id of selectedIds) {
+        if (id > 0 && id <= maxPid) {
+          flags[id] = 1;
+          const bOff = id * 4;
+          const pMaxX = boundsData[bOff + 2];
+          if (pMaxX >= 0) {
+            if (boundsData[bOff] < uMinX) uMinX = boundsData[bOff];
+            if (boundsData[bOff + 1] < uMinY) uMinY = boundsData[bOff + 1];
+            if (pMaxX > uMaxX) uMaxX = pMaxX;
+            if (boundsData[bOff + 3] > uMaxY) uMaxY = boundsData[bOff + 3];
+          }
+        }
+      }
+      if (uMaxX >= uMinX && uMaxY >= uMinY) {
+        const subW = uMaxX - uMinX + 1;
+        const subH = uMaxY - uMinY + 1;
+        const subImg = context.createImageData(subW, subH);
+        const dst32 = new Uint32Array(subImg.data.buffer);
+        const mapW = state.width;
+        let dstIdx = 0;
+        for (let y = uMinY; y <= uMaxY; y++) {
+          let srcIdx = y * mapW + uMinX;
+          for (let x = 0; x < subW; x++, srcIdx++, dstIdx++) {
+            if (flags[pids[srcIdx]]) dst32[dstIdx] = highlight32;
+          }
+        }
+        context.putImageData(subImg, uMinX, uMinY);
+      }
+      return this.schedule();
+    }
+
+    const colors = new Set([...selectedIds].map(id => state.provinceRgbById.get(id))
       .filter(Boolean).map(rgb => rgb[0] << 16 | rgb[1] << 8 | rgb[2]));
-    const context = this.mask.getContext('2d'), image = context.createImageData(state.width, state.height);
+    const image = context.createImageData(state.width, state.height);
     const pixels = state.pixelBuf;
     for (let offset = 0; offset < pixels.length; offset += 4) {
       if (!colors.has(pixels[offset] << 16 | pixels[offset + 1] << 8 | pixels[offset + 2])) continue;

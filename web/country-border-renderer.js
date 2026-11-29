@@ -35,13 +35,14 @@ class CountryBorderRenderer {
       in vec2 local_point;
       flat in float segment_length;
       uniform float line_width;
+      uniform vec3 line_color;
       out vec4 color;
       void main() {
         vec2 nearest = vec2(clamp(local_point.x, 0.0, segment_length), 0.0);
         float distance_to_line = distance(local_point, nearest);
         float alpha = 1.0 - smoothstep(line_width * 0.5 - 0.5,
                                       line_width * 0.5 + 0.5, distance_to_line);
-        color = vec4(alpha, alpha, 0.0, alpha);
+        color = vec4(line_color * alpha, alpha);
       }
     `);
     this.vertexArray = gl.createVertexArray();
@@ -52,7 +53,7 @@ class CountryBorderRenderer {
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
     gl.vertexAttribDivisor(0, 1);
     this.locations = {};
-    for (const name of ['viewport', 'pan', 'zoom', 'line_width']) {
+    for (const name of ['viewport', 'pan', 'zoom', 'line_width', 'line_color']) {
       this.locations[name] = gl.getUniformLocation(this.program, name);
     }
     this.segmentCount = 0;
@@ -65,7 +66,7 @@ class CountryBorderRenderer {
     this.segmentCount = segments.length / 4;
   }
 
-  render(mapState, lineWidth) {
+  render(mapState, lineWidth, rgb = [255, 255, 0]) {
     const gl = this.gl;
     const scale = window.devicePixelRatio || 1;
     const width = Math.max(1, Math.round(this.canvas.clientWidth * scale));
@@ -81,6 +82,12 @@ class CountryBorderRenderer {
     gl.uniform2f(this.locations.pan, mapState.panX * scale, mapState.panY * scale);
     gl.uniform1f(this.locations.zoom, mapState.zoom * scale);
     gl.uniform1f(this.locations.line_width, lineWidth * scale);
+    gl.uniform3f(
+      this.locations.line_color,
+      (rgb[0] ?? 255) / 255,
+      (rgb[1] ?? 255) / 255,
+      (rgb[2] ?? 0) / 255,
+    );
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     // One draw call, no CPU Path2D tessellation during zoom/pan.

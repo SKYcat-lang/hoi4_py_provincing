@@ -711,5 +711,199 @@ class SupportEditorApiTests(unittest.TestCase):
         self.assertIn({"level": 1, "province": 1}, api.supply_nodes)
 
 
+class ProvinceTerrainInferenceTests(unittest.TestCase):
+    VANILLA_LIKE_TERRAIN_TXT = """
+categories = {
+    unknown = {
+        color = { 255 0 0 }
+    }
+    ocean = {
+        color = { 40 83 176 }
+        movement_cost = 1.0
+        is_water = yes
+    }
+    lakes = {
+        color = { 58 91 255 }
+        movement_cost = 1.0
+        is_water = yes
+    }
+    forest = {
+        color = { 89 199 85 }
+        movement_cost = 1.5
+    }
+    hills = {
+        color = { 248 255 153 }
+        movement_cost = 1.5
+    }
+    mountain = {
+        color = { 157 192 208 }
+        movement_cost = 2.0
+    }
+    plains = {
+        color = { 255 129 66 }
+        movement_cost = 1.0
+    }
+}
+
+terrain = {
+    terrain_0 = { color = { 0 } type = plains }
+    terrain_1 = { color = { 1 } type = forest }
+    terrain_2 = { color = { 2 } type = hills }
+    terrain_4 = { color = { 4 } type = forest }
+    terrain_6 = { color = { 6 } type = mountain }
+    terrain_15 = { color = { 15 } type = ocean }
+    terrain_18 = { color = { 18 } type = mountain }
+}
+"""
+
+    def test_dominant_terrain_uses_graphical_palette_mapping_and_aggregates_variants(self) -> None:
+        from core.map_loader import (
+            load_graphical_terrain_index_names,
+            load_terrain_categories,
+        )
+        from core.province_analyzer import (
+            find_dominant_terrain,
+            find_dominant_terrains_batch,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="hoi4_terrain_infer_") as folder:
+            with open(os.path.join(folder, "00_terrain.txt"), "w", encoding="utf-8") as fh:
+                fh.write(self.VANILLA_LIKE_TERRAIN_TXT)
+
+            categories = load_terrain_categories(folder)
+            index_names = load_graphical_terrain_index_names(folder)
+
+            # Row 0: palette index 0 -> plains (NOT categories[0] == unknown)
+            # Row 1: palette index 4 -> forest (NOT categories[4] == hills)
+            # Row 2: 3 px of plains(0) vs 2 px of mountain(6) + 2 px of mountain(18) = 4 mountain
+            # Row 3: 5 px of ocean(15) + 2 px of forest(4) -> ignores water, picks forest
+            provinces_arr = np.array(
+                [
+                    [[10, 0, 0]] * 7,
+                    [[20, 0, 0]] * 7,
+                    [[30, 0, 0]] * 7,
+                    [[40, 0, 0]] * 7,
+                ],
+                dtype=np.uint8,
+            )
+            terrain_arr = np.array(
+                [
+                    [0, 0, 0, 0, 0, 0, 0],
+                    [4, 4, 4, 4, 4, 4, 4],
+                    [0, 0, 0, 6, 6, 18, 18],
+                    [15, 15, 15, 15, 15, 4, 4],
+                ],
+                dtype=np.uint8,
+            )
+
+            targets = [(10, 0, 0), (20, 0, 0), (30, 0, 0), (40, 0, 0)]
+            batch = find_dominant_terrains_batch(
+                provinces_arr,
+                terrain_arr,
+                targets,
+                categories,
+                terrain_index_names=index_names,
+            )
+            self.assertEqual(batch[(10, 0, 0)], "plains")
+            self.assertEqual(batch[(20, 0, 0)], "forest")
+            self.assertEqual(batch[(30, 0, 0)], "mountain")
+            self.assertEqual(batch[(40, 0, 0)], "forest")
+
+            for rgb, expected in batch.items():
+                self.assertEqual(
+                    find_dominant_terrain(
+                        provinces_arr,
+                        terrain_arr,
+                        rgb,
+                        categories,
+                        terrain_index_names=index_names,
+                    ),
+                    expected,
+                )
+
+    def test_mod_inherits_vanilla_terrain_on_save_and_respects_replace_path(self) -> None:
+        from unittest.mock import patch
+        from core.map_loader import load_definition_csv, load_effective_terrain_definitions
+        from main import Api
+
+        with (
+            tempfile.TemporaryDirectory(prefix="hoi4_vanilla_terrain_") as vanilla_dir,
+            tempfile.TemporaryDirectory(prefix="hoi4_mod_terrain_") as mod_dir,
+        ):
+            vanilla_terrain_dir = os.path.join(vanilla_dir, "common", "terrain")
+            os.makedirs(vanilla_terrain_dir, exist_ok=True)
+            with open(os.path.join(vanilla_terrain_dir, "00_terrain.txt"), "w", encoding="utf-8") as fh:
+                fh.write(self.VANILLA_LIKE_TERRAIN_TXT)
+
+            mod_map_dir = os.path.join(mod_dir, "map")
+            os.makedirs(mod_map_dir, exist_ok=True)
+
+            provinces_arr = np.array(
+                [
+                    [[10, 20, 30], [10, 20, 30]],
+                    [[10, 20, 30], [10, 20, 30]],
+                ],
+                dtype=np.uint8,
+            )
+            Image.fromarray(provinces_arr, mode="RGB").save(
+                os.path.join(mod_map_dir, "provinces.bmp"), format="BMP"
+            )
+
+            # Row 0 = palette index 0 (plains), Row 1 = palette index 4 (forest)
+            terrain_indices = np.array([[0, 0], [4, 4]], dtype=np.uint8)
+            palette = [
+                [(i * 17) % 256, (i * 29) % 256, (i * 43) % 256]
+                for i in range(256)
+            ]
+            write_terrain_bmp(
+                terrain_indices,
+                os.path.join(mod_map_dir, "terrain.bmp"),
+                palette,
+            )
+
+            with open(os.path.join(mod_map_dir, "definition.csv"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "0;0;0;0;land;false;unknown;0\n"
+                    "1;10;20;30;land;false;plains;1\n"
+                )
+
+            # Mod has NO common/terrain directory -> inherits vanilla 00_terrain.txt
+            api = Api()
+            with patch("main.discover_game_root", return_value=vanilla_dir):
+                loaded = api.load_map_folder(mod_dir)
+            self.assertTrue(loaded["ok"], loaded)
+            self.assertNotIn("unknown", loaded["terrainCategoryNames"])
+            self.assertIn("plains", loaded["terrainCategoryNames"])
+            self.assertIn("forest", loaded["terrainCategoryNames"])
+
+            # Paint two new provinces: top-right on index 0 (plains), bottom row on index 4 (forest)
+            api.provinces_arr[0, 1] = [50, 60, 70]
+            api.provinces_arr[1, :] = [80, 90, 100]
+
+            preview = api.preview_save()
+            self.assertTrue(preview["ok"], preview)
+            preview_by_rgb = {tuple(p["rgb"]): p["terrain"] for p in preview["newProvinces"]}
+            self.assertEqual(preview_by_rgb[(50, 60, 70)], "plains")
+            self.assertEqual(preview_by_rgb[(80, 90, 100)], "forest")
+
+            saved = api.commit_save({}, {})
+            self.assertTrue(saved["ok"], saved)
+            reloaded_defs = load_definition_csv(os.path.join(mod_map_dir, "definition.csv"))
+            defs_by_rgb = {p.rgb: p.terrain for p in reloaded_defs if p.id != 0}
+            self.assertEqual(defs_by_rgb[(50, 60, 70)], "plains")
+            self.assertEqual(defs_by_rgb[(80, 90, 100)], "forest")
+
+            # If descriptor.mod declares replace_path = "common/terrain", vanilla is not inherited
+            with open(os.path.join(mod_dir, "descriptor.mod"), "w", encoding="utf-8") as fh:
+                fh.write('name = "Total Conversion"\nreplace_path = "common/terrain"\n')
+            cats_replaced, idx_replaced = load_effective_terrain_definitions(
+                os.path.join(mod_dir, "common", "terrain"),
+                mod_root=mod_dir,
+                fallback_game_root=vanilla_dir,
+            )
+            self.assertEqual(cats_replaced, [])
+            self.assertEqual(idx_replaced, {})
+
+
 if __name__ == "__main__":
     unittest.main()

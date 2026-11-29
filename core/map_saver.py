@@ -9,15 +9,24 @@ from PIL import Image
 from .definitions import Province
 from .province_analyzer import (
     find_adjacent_colors,
-    find_used_colors,
     find_dominant_terrain,
+    find_dominant_terrains_batch,
+    find_used_colors,
     has_sea_neighbor,
     infer_continent_from_neighbors,
+    rgb_to_int,
 )
 
 
-def analyze_for_save_v2(provinces_arr, terrain_arr, existing_provinces, terrain_categories):
-    used = find_used_colors(provinces_arr)
+def analyze_for_save_v2(
+    provinces_arr,
+    terrain_arr,
+    existing_provinces,
+    terrain_categories,
+    *,
+    packed=None,
+):
+    used = find_used_colors(provinces_arr, packed=packed)
     by_rgb = {p.rgb: p for p in existing_provinces}
     new_set = used - set(by_rgb.keys())
     new_set.discard((0, 0, 0))
@@ -37,16 +46,35 @@ analyze_for_save = analyze_for_save_v2
 
 def build_new_provinces(provinces_arr, terrain_arr, new_rgbs, existing_provinces,
                        terrain_categories, province_type_overrides=None,
-                       parent_rgb_resolver=None):
+                       parent_rgb_resolver=None, *, terrain_index_names=None,
+                       packed=None, return_adjacency: bool = False):
     """새 RGB들에 대한 Province 객체 리스트 생성.
 
     parent_rgb_resolver: 선택. callable(new_rgb_tuple) -> Province | None
       주어지면 land 프로빈스의 'continent'를 부모 → 인접 → europe(1) 순으로 결정.
       None이면 기존 인접 기반 동작(하위 호환).
     """
+    if not new_rgbs:
+        return ([], {}) if return_adjacency else []
+
+    if packed is None:
+        packed = rgb_to_int(provinces_arr)
     overrides = province_type_overrides or {}
     by_rgb = {p.rgb: p for p in existing_provinces}
-    adj = find_adjacent_colors(provinces_arr, set(new_rgbs))
+    adj = find_adjacent_colors(provinces_arr, set(new_rgbs), packed=packed)
+    land_rgbs = [rgb for rgb in new_rgbs if overrides.get(rgb, "land") not in ("sea", "lake")]
+    terrains_by_rgb = (
+        find_dominant_terrains_batch(
+            provinces_arr,
+            terrain_arr,
+            land_rgbs,
+            terrain_categories,
+            terrain_index_names=terrain_index_names,
+            packed=packed,
+        )
+        if land_rgbs
+        else {}
+    )
     next_id = max((p.id for p in existing_provinces), default=0) + 1
     out = []
     for rgb in new_rgbs:
@@ -56,7 +84,7 @@ def build_new_provinces(provinces_arr, terrain_arr, new_rgbs, existing_provinces
         elif ptype == "lake":
             terrain = "lakes"
         else:
-            terrain = find_dominant_terrain(provinces_arr, terrain_arr, rgb, terrain_categories)
+            terrain = terrains_by_rgb.get(rgb, "plains")
         if ptype == "land":
             cont = 0
             # 1) 부모 상속 우선
@@ -79,6 +107,8 @@ def build_new_provinces(provinces_arr, terrain_arr, new_rgbs, existing_provinces
             type=ptype, coastal=coastal, terrain=terrain, continent=cont,
         ))
         next_id += 1
+    if return_adjacency:
+        return out, adj
     return out
 
 

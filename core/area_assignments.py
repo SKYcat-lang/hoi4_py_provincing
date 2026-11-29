@@ -36,6 +36,43 @@ def update_area_assignment(
     return previous
 
 
+def group_desired_by_area(
+    assignments: dict[int, int],
+    removed_ids: set[int] | None = None,
+) -> dict[int, set[int]]:
+    """Build ``area_id -> set(province_ids)`` in a single O(P) pass."""
+    grouped: dict[int, set[int]] = {}
+    if removed_ids:
+        for province_id, area_id in assignments.items():
+            if province_id in removed_ids:
+                continue
+            bucket = grouped.get(area_id)
+            if bucket is None:
+                grouped[area_id] = {province_id}
+            else:
+                bucket.add(province_id)
+    else:
+        for province_id, area_id in assignments.items():
+            bucket = grouped.get(area_id)
+            if bucket is None:
+                grouped[area_id] = {province_id}
+            else:
+                bucket.add(province_id)
+    return grouped
+
+
+def area_file_changes_from_desired(
+    area: Any,
+    desired: set[int],
+    removed_ids: set[int] | None = None,
+) -> tuple[list[int], set[int]]:
+    removed_ids = removed_ids or set()
+    current = set(area.province_ids)
+    additions = sorted(desired - current)
+    removals = (current - desired) | (current & removed_ids)
+    return additions, removals
+
+
 def area_file_changes(
     area: Any,
     assignments: dict[int, int],
@@ -48,10 +85,7 @@ def area_file_changes(
         for province_id, area_id in assignments.items()
         if area_id == area.id and province_id not in removed_ids
     }
-    current = set(area.province_ids)
-    additions = sorted(desired - current)
-    removals = (current - desired) | (current & removed_ids)
-    return additions, removals
+    return area_file_changes_from_desired(area, desired, removed_ids)
 
 
 def pick_neighbor_area_id(

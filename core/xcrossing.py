@@ -8,15 +8,14 @@ from __future__ import annotations
 
 import numpy as np
 
+from .province_analyzer import rgb_to_int
+
 
 def find_all_xcrossings(arr: np.ndarray, max_results: int = 5000) -> list[tuple[int, int]]:
     """이미지 전체를 스캔해서 X-crossing 좌표 리스트를 반환.
 
     좌표는 (x, y)로 2×2 윈도우의 좌상단. 즉 검사 대상 픽셀은
     (x, y), (x+1, y), (x, y+1), (x+1, y+1).
-
-    벡터화된 비교로 5632×2048에서도 100~200ms 수준.
-    너무 많이 발견되면 (모드 작업 초기엔 의미 없는 잡음일 수 있어) 상한 적용.
     """
     if arr.ndim != 3 or arr.shape[2] != 3:
         return []
@@ -24,35 +23,40 @@ def find_all_xcrossings(arr: np.ndarray, max_results: int = 5000) -> list[tuple[
     if h < 2 or w < 2:
         return []
 
-    # RGB → packed int32 (3비교 대신 1비교)
-    packed = (
-        arr[..., 0].astype(np.int32) << 16
-        | arr[..., 1].astype(np.int32) << 8
-        | arr[..., 2].astype(np.int32)
-    )
+    packed = rgb_to_int(arr)
 
-    # 4개 corner 슬라이스 (모두 (h-1, w-1) 형태)
-    tl = packed[:-1, :-1]   # (x, y)
-    tr = packed[:-1, 1:]    # (x+1, y)
-    bl = packed[1:, :-1]    # (x, y+1)
-    br = packed[1:, 1:]     # (x+1, y+1)
+    tl = packed[:-1, :-1]
+    tr = packed[:-1, 1:]
+    bl = packed[1:, :-1]
+    br = packed[1:, 1:]
 
-    # 4색이 서로 다르려면 6개의 쌍이 모두 다름
-    diff = (
-        (tl != tr) & (tl != bl) & (tl != br)
-        & (tr != bl) & (tr != br)
-        & (bl != br)
-    )
-
-    ys, xs = np.where(diff)
-    if len(xs) == 0:
+    # 99.8% 이상의 내부 픽셀을 단 2회의 비교로 조기 탈락시킨 뒤 후보만 정밀 검사
+    cand = tl != tr
+    cand &= tl != bl
+    ys, xs = np.where(cand)
+    if xs.size == 0:
         return []
 
-    if len(xs) > max_results:
+    tl_c = tl[ys, xs]
+    tr_c = tr[ys, xs]
+    bl_c = bl[ys, xs]
+    br_c = br[ys, xs]
+    keep = (
+        (tl_c != br_c)
+        & (tr_c != bl_c)
+        & (tr_c != br_c)
+        & (bl_c != br_c)
+    )
+    xs = xs[keep]
+    ys = ys[keep]
+    if xs.size == 0:
+        return []
+
+    if xs.size > max_results:
         xs = xs[:max_results]
         ys = ys[:max_results]
 
-    return [(int(x), int(y)) for x, y in zip(xs, ys)]
+    return list(zip(xs.tolist(), ys.tolist()))
 
 
 def find_xcrossings_near(
@@ -67,8 +71,58 @@ def find_xcrossings_near(
     if arr.ndim != 3 or arr.shape[2] != 3:
         return []
     h, w = arr.shape[:2]
-    if h < 2 or w < 2:
+    if h < 2 or w < 2 or not pixels:
         return []
+
+    if isinstance(pixels, list) and len(pixels) >= 16:
+        pts = np.asarray(pixels, dtype=np.int32)
+        if pts.ndim == 2 and pts.shape[1] >= 2:
+            px = pts[:, 0]
+            py = pts[:, 1]
+            cx = np.concatenate((px - 1, px - 1, px, px))
+            cy = np.concatenate((py - 1, py, py - 1, py))
+            valid = (cx >= 0) & (cx < w - 1) & (cy >= 0) & (cy < h - 1)
+            cx = cx[valid]
+            cy = cy[valid]
+            if cx.size == 0:
+                return []
+            flat_cand = np.unique(cy * w + cx)
+            ys = flat_cand // w
+            xs = flat_cand % w
+
+            p00 = (
+                (arr[ys, xs, 0].astype(np.int32) << 16)
+                | (arr[ys, xs, 1].astype(np.int32) << 8)
+                | arr[ys, xs, 2].astype(np.int32)
+            )
+            p10 = (
+                (arr[ys, xs + 1, 0].astype(np.int32) << 16)
+                | (arr[ys, xs + 1, 1].astype(np.int32) << 8)
+                | arr[ys, xs + 1, 2].astype(np.int32)
+            )
+            p01 = (
+                (arr[ys + 1, xs, 0].astype(np.int32) << 16)
+                | (arr[ys + 1, xs, 1].astype(np.int32) << 8)
+                | arr[ys + 1, xs, 2].astype(np.int32)
+            )
+            p11 = (
+                (arr[ys + 1, xs + 1, 0].astype(np.int32) << 16)
+                | (arr[ys + 1, xs + 1, 1].astype(np.int32) << 8)
+                | arr[ys + 1, xs + 1, 2].astype(np.int32)
+            )
+            keep = (
+                (p00 != p10)
+                & (p00 != p01)
+                & (p00 != p11)
+                & (p10 != p01)
+                & (p10 != p11)
+                & (p01 != p11)
+            )
+            if not keep.any():
+                return []
+            res = list(zip(xs[keep].tolist(), ys[keep].tolist()))
+            res.sort()
+            return res
 
     # 후보 좌상단 좌표 모집 (set으로 dedup)
     candidates: set[tuple[int, int]] = set()

@@ -66,8 +66,33 @@ const {chromium} = require('playwright');
     await page.waitForFunction(() => document.querySelector('#victory-point-overlay-canvas').hidden);
     await page.locator('#layer-country-colors-toggle').uncheck();
     assert.deepEqual(await page.evaluate(() => Array.from(ctx.getImageData(51, 60, 1, 1).data)), [80, 130, 95, 255]);
+
+    // Border labels, white/yellow defaults, and dropdown RGB palette verification
+    assert.equal((await page.locator('label[for="layer-province-border-toggle"]').innerText()).trim(), '프로빈스 경계 보기');
+    assert.equal((await page.locator('label[for="layer-state-border-toggle"]').innerText()).trim(), '스테이트 경계 보기');
+    assert.equal((await page.locator('label[for="layer-country-border-toggle"]').innerText()).trim(), '국가 경계 보기');
+    assert.deepEqual(await page.evaluate(() => state.provinceBorderRgb), [255, 255, 255]);
+    assert.deepEqual(await page.evaluate(() => state.stateBorderRgb), [255, 255, 255]);
+    assert.deepEqual(await page.evaluate(() => state.countryBorderRgb), [255, 255, 0]);
+    assert.equal(await page.locator('#layer-province-border-width').inputValue(), '0.65');
+    assert.equal(await page.locator('#layer-state-border-width').inputValue(), '2.5');
+    assert.equal(await page.locator('#layer-country-border-width').inputValue(), '3.5');
+
+    const stateColorBtn = page.locator('[data-border-color-trigger="state"]');
+    await stateColorBtn.click();
+    assert.equal(await page.locator('#layer-state-border-toggle').isChecked(), false);
+    assert.equal(await page.locator('#border-color-drawer-state').isHidden(), false);
+    await page.locator('#border-color-drawer-state input[data-ch="0"]').fill('10');
+    await page.locator('#border-color-drawer-state input[data-ch="1"]').fill('220');
+    await page.locator('#border-color-drawer-state input[data-ch="2"]').fill('140');
+    assert.deepEqual(await page.evaluate(() => state.stateBorderRgb), [10, 220, 140]);
+    await page.locator('#border-color-drawer-state .border-color-reset').click();
+    assert.deepEqual(await page.evaluate(() => state.stateBorderRgb), [255, 255, 255]);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#border-color-drawer-state').isHidden(), true);
+
     assert.deepEqual(errors, []);
-    console.log('PASS: country base palette, state/region precedence, brush edits, victory-point toggle and transforms');
+    console.log('PASS: country base palette, state/region precedence, brush edits, victory-point toggle, border labels & RGB palette');
   } finally {
     await browser.close();
   }

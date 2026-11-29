@@ -1,28 +1,98 @@
 'use strict';
 
 function buildProvinceIdPixels({ width, height, pixelBuf, rgbToProvinceId }) {
+  const total = width * height;
+  const pixels = new Uint8ClampedArray(total * 4);
   let minimumId = Infinity, maximumId = -Infinity;
   for (const [rgb, id] of rgbToProvinceId) {
     if (id <= 0 || rgb === '0,0,0') continue;
-    minimumId = Math.min(minimumId, id);
-    maximumId = Math.max(maximumId, id);
+    if (id < minimumId) minimumId = id;
+    if (id > maximumId) maximumId = id;
   }
-  const colorByRgb = new Map();
+  if (minimumId === Infinity || total === 0) return pixels;
+
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const packRgba32 = isLE
+    ? (r, b) => ((0xff000000 | (b << 16) | r) >>> 0)
+    : (r, b) => (((r << 24) | (b << 8) | 0xff) >>> 0);
+
+  let tableSize = 65536;
+  const needed = Math.max(64, rgbToProvinceId.size * 2);
+  while (tableSize < needed) tableSize <<= 1;
+  const mask = tableSize - 1;
+  const shift = 32 - Math.round(Math.log2(tableSize));
+  const tableKeys = new Int32Array(tableSize).fill(-1);
+  const tableColor32 = new Uint32Array(tableSize);
+
+  const span = maximumId > minimumId ? (maximumId - minimumId) : 0;
   for (const [rgb, id] of rgbToProvinceId) {
     if (id <= 0 || rgb === '0,0,0') continue;
-    const [red, green, blue] = rgb.split(',').map(Number);
-    const ratio = maximumId > minimumId ? (id - minimumId) / (maximumId - minimumId) : 0;
-    colorByRgb.set((red << 16) | (green << 8) | blue,
-      [Math.round(255 * (1 - ratio)), 0, Math.round(255 * ratio)]);
+    const c1 = rgb.indexOf(',');
+    const c2 = rgb.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const red = Number(rgb.slice(0, c1)) & 0xff;
+    const green = Number(rgb.slice(c1 + 1, c2)) & 0xff;
+    const blue = Number(rgb.slice(c2 + 1)) & 0xff;
+    if (red === 0 && green === 0 && blue === 0) continue;
+    const ratio = span > 0 ? (id - minimumId) / span : 0;
+    const outR = Math.round(255 * (1 - ratio));
+    const outB = Math.round(255 * ratio);
+    const key = isLE ? ((blue << 16) | (green << 8) | red) : ((red << 16) | (green << 8) | blue);
+    let slot = ((key * 2654435761) >>> shift) & mask;
+    while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+      slot = (slot + 1) & mask;
+    }
+    tableKeys[slot] = key;
+    tableColor32[slot] = packRgba32(outR, outB);
   }
-  const pixels = new Uint8ClampedArray(width * height * 4);
-  for (let offset = 0; offset < pixels.length; offset += 4) {
-    const color = colorByRgb.get((pixelBuf[offset] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset + 2]);
-    // Unregistered colors have no ID yet; leave the underlying map visible.
-    if (!color) continue;
-    pixels[offset] = color[0];
-    pixels[offset + 2] = color[2];
-    pixels[offset + 3] = 255;
+
+  if (isLE && pixelBuf.byteOffset % 4 === 0 && pixels.byteOffset % 4 === 0) {
+    const src32 = new Uint32Array(pixelBuf.buffer, pixelBuf.byteOffset, total);
+    const dst32 = new Uint32Array(pixels.buffer, pixels.byteOffset, total);
+    let lastKey = -1;
+    let lastColor = 0;
+    for (let i = 0; i < total; i++) {
+      const key = src32[i] & 0x00ffffff;
+      if (key === lastKey) {
+        if (lastColor !== 0) dst32[i] = lastColor;
+        continue;
+      }
+      lastKey = key;
+      if (key === 0) {
+        lastColor = 0;
+        continue;
+      }
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      let c32 = 0;
+      while (true) {
+        const tk = tableKeys[slot];
+        if (tk === key) {
+          c32 = tableColor32[slot];
+          break;
+        }
+        if (tk === -1) break;
+        slot = (slot + 1) & mask;
+      }
+      lastColor = c32;
+      if (c32 !== 0) dst32[i] = c32;
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      const offset = i * 4;
+      const key = isLE
+        ? ((pixelBuf[offset + 2] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset])
+        : ((pixelBuf[offset] << 16) | (pixelBuf[offset + 1] << 8) | pixelBuf[offset + 2]);
+      if (key === 0) continue;
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+        slot = (slot + 1) & mask;
+      }
+      if (tableKeys[slot] !== key) continue;
+      const c32 = tableColor32[slot];
+      pixels[offset] = isLE ? (c32 & 0xff) : ((c32 >>> 24) & 0xff);
+      pixels[offset + 2] = isLE ? ((c32 >>> 16) & 0xff) : ((c32 >>> 8) & 0xff);
+      pixels[offset + 3] = 255;
+    }
   }
   return pixels;
 }

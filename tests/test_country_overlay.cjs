@@ -90,8 +90,9 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
     ['#country-colors-note', {}],
   ]);
   const map = makeMap();
+  map.countryBorderRgb = [12, 180, 250];
   const canvas = {style: {}, addEventListener() {}};
-  let worker, uploads = 0, draws = 0;
+  let worker, uploads = 0, draws = 0, lastRgb = null;
   const requests = [];
   const environment = vm.createContext({
     map, canvas,
@@ -100,7 +101,7 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
     Worker: class {constructor() {worker = this;} postMessage(request) {requests.push(request);}},
     CountryBorderRenderer: class {
       upload() {uploads++;}
-      render(state, width) {assert.equal(width, 3.5); draws++;}
+      render(state, width, rgb) {assert.equal(width, 3.5); lastRgb = rgb; draws++;}
     },
   });
   vm.runInContext(readFileSync(path.join(__dirname, '../web/country-overlay.js'), 'utf8'), environment);
@@ -123,6 +124,7 @@ test('country worker requests are coalesced, stale results ignored, and pan reus
   assert.equal(requests.length, 2);
   assert.equal(uploads, 1);
   assert.equal(draws, 10);
+  assert.deepEqual(lastRgb, [12, 180, 250]);
   elements.get('#layer-country-border-toggle').checked = false;
   overlay.render();
   assert.equal(canvas.style.display, 'none');

@@ -21,6 +21,9 @@ const state = {
   height: 0,
   imageData: null,         // 프로빈스 편집용 ImageData (편집 대상)
   pixelBuf: null,          // imageData.data (Uint8ClampedArray)
+  pixelProvinceIds: null,  // Uint16Array | Uint32Array 캐시 (픽셀 인덱스 -> province_id)
+  pixelProvinceIdsDirty: true,
+  maxProvinceId: 0,
   stateImageData: null,    // 스테이트 맵용 ImageData (캐시, 매핑 변경 시 갱신)
   stateImageDirty: true,   // 다음 탭 진입 시 재구성해야 하는가
   stateBorderImageData: null,
@@ -116,6 +119,11 @@ const state = {
   activeStrokeKind: null,
   provinceBordersDirty: true,
   provinceBorderDirtyBounds: null,
+  stateBorderDirtyBounds: null,
+  stateBorderFullDirty: true,
+  provinceBorderRgb: [255, 255, 255],
+  stateBorderRgb: [255, 255, 255],
+  countryBorderRgb: [255, 255, 0],
   referenceLayers: [],
   nextReferenceLayerId: 1,
   selectedReferenceLayerId: null,
@@ -130,6 +138,45 @@ const state = {
   supportLassoBounds: null,
   supportLassoDrawing: false,
   supportLassoDrag: null,
+  provincePixelsRevision: 0,
+  mapCanvasBase: {
+    kind: null,
+    revision: -1,
+    countryColors: false,
+    countryFillRev: -1,
+  },
+};
+
+function createDirtyRect() {
+  return { minX: 0x7fffffff, minY: 0x7fffffff, maxX: -1, maxY: -1 };
+}
+function resetDirtyRect(d) {
+  d.minX = 0x7fffffff;
+  d.minY = 0x7fffffff;
+  d.maxX = -1;
+  d.maxY = -1;
+}
+function markDirtyPixel(d, x, y) {
+  if (x < d.minX) d.minX = x;
+  if (y < d.minY) d.minY = y;
+  if (x > d.maxX) d.maxX = x;
+  if (y > d.maxY) d.maxY = y;
+}
+function consumeDirtyRect(d, maxW, maxH) {
+  if (d.maxX < d.minX || d.maxY < d.minY) return null;
+  const x = Math.max(0, d.minX);
+  const y = Math.max(0, d.minY);
+  const x1 = Math.min(maxW - 1, d.maxX);
+  const y1 = Math.min(maxH - 1, d.maxY);
+  resetDirtyRect(d);
+  if (x1 < x || y1 < y) return null;
+  return { x, y, w: x1 - x + 1, h: y1 - y + 1 };
+}
+const dirtyRects = {
+  province: createDirtyRect(),
+  terrain: createDirtyRect(),
+  heightmap: createDirtyRect(),
+  rivers: createDirtyRect(),
 };
 
 const canvas = $('#map-canvas');
@@ -145,7 +192,7 @@ protectCtx.imageSmoothingEnabled = false;
 
 // 레이어 캔버스 (rivers, terrain)
 const riversLayerCanvas = $('#rivers-layer-canvas');
-const riversLayerCtx = riversLayerCanvas.getContext('2d');
+const riversLayerCtx = riversLayerCanvas.getContext('2d', { willReadFrequently: true });
 riversLayerCtx.imageSmoothingEnabled = false;
 
 const terrainLayerCanvas = $('#terrain-layer-canvas');
@@ -177,11 +224,12 @@ const provinceIdOverlay = new ProvinceIdOverlay($('#province-id-colors-canvas'),
 const impassableOverlay = new ImpassableOverlay($('#impassable-overlay-canvas'), () => state);
 const victoryPointOverlay = new VictoryPointOverlay({
   canvas: $('#victory-point-overlay-canvas'), toggle: $('#layer-victory-points-toggle'),
+  sourceSelect: $('#victory-points-source'),
   folderButton: $('#victory-points-folder'), feedback: $('#victory-points-feedback'),
   viewport: $('#canvas-area'), getMapState: () => state, report: setStatus,
-  load: pickFolder => pickFolder
-    ? window.pywebview.api.pick_victory_point_game_root()
-    : window.pywebview.api.load_victory_points(),
+  load: (pickFolder, source) => pickFolder
+    ? window.pywebview.api.pick_victory_point_game_root(source)
+    : window.pywebview.api.load_victory_points('', source),
 });
 const provinceSearch = new ProvinceSearch({
   form: $('#province-search-form'), input: $('#province-search-input'),
@@ -209,6 +257,83 @@ let selectionOverlayFrame = 0;
 let selectionOverlayMaskDirty = true;
 
 const referenceLayerHost = $('#reference-layer-host');
+const canvasAreaEl = $('#canvas-area');
+const statusEl = $('#status');
+const zoomInfoEl = $('#zoom-info');
+const cursorInfoEl = $('#cursor-info');
+const supportBrushPreviewEl = $('#support-brush-preview');
+
+let cachedCanvasAreaRect = null;
+function invalidateCanvasAreaRect() {
+  cachedCanvasAreaRect = null;
+}
+function getCanvasAreaRect() {
+  if (!cachedCanvasAreaRect) {
+    cachedCanvasAreaRect = canvasAreaEl.getBoundingClientRect();
+  }
+  return cachedCanvasAreaRect;
+}
+
+// 24비트 RGB(r<<16 | g<<8 | b) 호수/바다 보호 비트셋 (각 2MiB 지연 할당)
+let lakeRgbBits = null;
+let seaRgbBits = null;
+let waterBitsValid = false;
+let waterBitsLakeSize = -1;
+let waterBitsSeaSize = -1;
+let lastSetRgbPacked = -1;
+let lastSetRgbPid = 0;
+let lastSetRgbMapSize = -1;
+
+function invalidateWaterRgbBitsets() {
+  waterBitsValid = false;
+  lastSetRgbPacked = -1;
+}
+
+function fillRgbBitsetFromKeySet(bits, keySet) {
+  bits.fill(0);
+  for (const k of keySet) {
+    const c1 = k.indexOf(',');
+    const c2 = k.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const r = Number(k.slice(0, c1)) & 0xff;
+    const g = Number(k.slice(c1 + 1, c2)) & 0xff;
+    const b = Number(k.slice(c2 + 1)) & 0xff;
+    const packed = (r << 16) | (g << 8) | b;
+    bits[packed >>> 3] |= 1 << (packed & 7);
+  }
+}
+
+function ensureWaterRgbBitsets() {
+  if (waterBitsValid &&
+      waterBitsLakeSize === state.lakeRgbSet.size &&
+      waterBitsSeaSize === state.seaRgbSet.size &&
+      lakeRgbBits && seaRgbBits) {
+    return;
+  }
+  if (!lakeRgbBits) lakeRgbBits = new Uint8Array(1 << 21);
+  if (!seaRgbBits) seaRgbBits = new Uint8Array(1 << 21);
+  fillRgbBitsetFromKeySet(lakeRgbBits, state.lakeRgbSet);
+  fillRgbBitsetFromKeySet(seaRgbBits, state.seaRgbSet);
+  waterBitsLakeSize = state.lakeRgbSet.size;
+  waterBitsSeaSize = state.seaRgbSet.size;
+  waterBitsValid = true;
+}
+
+// 높이맵/강 브러시 스트로크 원본값 스탬프 버퍼 (모드 사용 시에만 지연 할당)
+let strokeOrigValues = null;
+let strokeOrigIndices = [];
+function ensureStrokeOrigBuffer() {
+  const total = state.width * state.height;
+  if (!strokeOrigValues || strokeOrigValues.length !== total) {
+    strokeOrigValues = new Int16Array(total);
+    strokeOrigValues.fill(-1);
+  }
+  strokeOrigIndices.length = 0;
+}
+function releaseStrokeOrigBuffer() {
+  strokeOrigValues = null;
+  strokeOrigIndices.length = 0;
+}
 
 // X-crossing 좌표 [(x,y), ...]
 state.xcrossings = [];
@@ -222,10 +347,17 @@ function rgbToHex([r, g, b]) {
   const h = (n) => n.toString(16).padStart(2, '0');
   return `#${h(r)}${h(g)}${h(b)}`;
 }
-function setStatus(msg) { $('#status').textContent = msg; }
+function setStatus(msg) {
+  if (statusEl.textContent !== msg) statusEl.textContent = msg;
+}
 
+let lastZoomPct = -1;
 function updateZoomLabel() {
-  $('#zoom-info').textContent = `${Math.round(state.zoom * 100)}%`;
+  const pct = Math.round(state.zoom * 100);
+  if (pct !== lastZoomPct) {
+    lastZoomPct = pct;
+    zoomInfoEl.textContent = `${pct}%`;
+  }
 }
 function updateCurrentColorLabel() {
   $('#current-swatch').style.background = rgbToHex(state.currentRgb);
@@ -260,8 +392,12 @@ function applyManualProvinceRgb() {
       : `수동 RGB 선택: ${rgbToHex(rgb).toUpperCase()} · 기존 프로빈스 ID ${provinceId} 색`,
   );
 }
+let terrainPaletteButtons = [];
+let activeTerrainPaletteBtn = null;
+
 function terrainPaletteEntry(index = state.currentTerrainIndex) {
-  return state.terrainPalette.find(entry => entry.index === index) || null;
+  return state.terrainPalette[index] ||
+    state.terrainPalette.find(entry => entry.index === index) || null;
 }
 function updateTerrainPaletteLabel() {
   const entry = terrainPaletteEntry();
@@ -270,19 +406,23 @@ function updateTerrainPaletteLabel() {
   if (!entry) {
     if (swatch) swatch.style.background = 'transparent';
     if (label) label.textContent = '-';
+    if (activeTerrainPaletteBtn) {
+      activeTerrainPaletteBtn.classList.remove('active');
+      activeTerrainPaletteBtn = null;
+    }
     return;
   }
   if (swatch) swatch.style.background = rgbToHex(entry.rgb);
   if (label) {
     label.textContent = `#${entry.index} ${entry.name || '이름 없음'} · ${rgbToHex(entry.rgb).toUpperCase()}`;
   }
-  document.querySelectorAll('.terrain-palette-item.active').forEach(item => {
-    item.classList.remove('active');
-  });
-  const active = document.querySelector(
-    `.terrain-palette-item[data-terrain-index="${entry.index}"]`,
-  );
-  if (active) active.classList.add('active');
+  const nextActive = terrainPaletteButtons[entry.index] ||
+    document.querySelector(`.terrain-palette-item[data-terrain-index="${entry.index}"]`);
+  if (activeTerrainPaletteBtn && activeTerrainPaletteBtn !== nextActive) {
+    activeTerrainPaletteBtn.classList.remove('active');
+  }
+  if (nextActive) nextActive.classList.add('active');
+  activeTerrainPaletteBtn = nextActive || null;
 }
 
 function selectTerrainIndex(index, announce = true) {
@@ -301,6 +441,9 @@ function renderTerrainPaletteGrid() {
   const grid = $('#terrain-palette-grid');
   if (!grid) return;
   grid.replaceChildren();
+  terrainPaletteButtons = [];
+  activeTerrainPaletteBtn = null;
+  const frag = document.createDocumentFragment();
   for (const entry of state.terrainPalette) {
     const item = document.createElement('button');
     item.type = 'button';
@@ -318,8 +461,10 @@ function renderTerrainPaletteGrid() {
     name.className = 'palette-name';
     name.textContent = entry.name || '이름 없음';
     item.append(chip, index, name);
-    grid.appendChild(item);
+    terrainPaletteButtons[entry.index] = item;
+    frag.appendChild(item);
   }
+  grid.appendChild(frag);
   updateTerrainPaletteLabel();
 }
 
@@ -376,8 +521,20 @@ function loadOverlayLayer(layerCanvas, layerCtx, dataUrl) {
 
 async function loadImageElement(dataUrl) {
   if (!dataUrl) return null;
+  if (typeof window.createImageBitmap === 'function' && typeof window.fetch === 'function') {
+    try {
+      const response = await fetch(dataUrl);
+      const blob = await response.blob();
+      return await createImageBitmap(blob, {
+        premultiplyAlpha: 'none',
+        colorSpaceConversion: 'none',
+      });
+    } catch (_err) {
+      // Fallback to HTMLImageElement below.
+    }
+  }
   const image = new Image();
-  image.decoding = 'sync';
+  image.decoding = 'async';
   await new Promise((resolve, reject) => {
     image.onload = resolve;
     image.onerror = reject;
@@ -386,35 +543,70 @@ async function loadImageElement(dataUrl) {
   return image;
 }
 
+function releaseDecodedImage(image) {
+  if (image && typeof image.close === 'function') {
+    try { image.close(); } catch (_err) {}
+  }
+}
+
+function ensureCanvasSize(el, w = state.width, h = state.height) {
+  if (!el || w <= 0 || h <= 0) return false;
+  if (el.width !== w || el.height !== h) {
+    el.width = w;
+    el.height = h;
+    return true;
+  }
+  return false;
+}
+
+function releaseCanvasSurface(el) {
+  if (!el) return;
+  if (el.width !== 1 || el.height !== 1) {
+    el.width = 1;
+    el.height = 1;
+  }
+}
+
 async function loadTerrainEditorData(colorDataUrl, indexDataUrl) {
   state.terrainImageData = null;
   state.terrainPixelBuf = null;
   state.terrainIndexBuf = null;
 
-  const colorImage = await loadImageElement(colorDataUrl);
+  const [colorImage, indexImage] = await Promise.all([
+    loadImageElement(colorDataUrl),
+    loadImageElement(indexDataUrl),
+  ]);
+  if (!colorImage && !indexImage) return;
+
+  const decodeCanvas = document.createElement('canvas');
+  decodeCanvas.width = state.width;
+  decodeCanvas.height = state.height;
+  const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+  decodeCtx.imageSmoothingEnabled = false;
+
   if (colorImage) {
-    terrainLayerCtx.clearRect(0, 0, terrainLayerCanvas.width, terrainLayerCanvas.height);
-    terrainLayerCtx.drawImage(colorImage, 0, 0);
-    state.terrainImageData = terrainLayerCtx.getImageData(
+    decodeCtx.clearRect(0, 0, state.width, state.height);
+    decodeCtx.drawImage(colorImage, 0, 0);
+    releaseDecodedImage(colorImage);
+    state.terrainImageData = decodeCtx.getImageData(
       0, 0, state.width, state.height,
     );
     state.terrainPixelBuf = state.terrainImageData.data;
   }
 
-  const indexImage = await loadImageElement(indexDataUrl);
   if (indexImage) {
-    const indexCanvas = document.createElement('canvas');
-    indexCanvas.width = state.width;
-    indexCanvas.height = state.height;
-    const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
-    indexCtx.drawImage(indexImage, 0, 0);
-    const rgba = indexCtx.getImageData(0, 0, state.width, state.height).data;
+    decodeCtx.clearRect(0, 0, state.width, state.height);
+    decodeCtx.drawImage(indexImage, 0, 0);
+    releaseDecodedImage(indexImage);
+    const rgba = decodeCtx.getImageData(0, 0, state.width, state.height).data;
     const indices = new Uint8Array(state.width * state.height);
     for (let source = 0, target = 0; source < rgba.length; source += 4, target++) {
       indices[target] = rgba[source];
     }
     state.terrainIndexBuf = indices;
   }
+  decodeCanvas.width = 1;
+  decodeCanvas.height = 1;
 }
 
 async function loadHeightmapEditorData(dataUrl) {
@@ -423,23 +615,41 @@ async function loadHeightmapEditorData(dataUrl) {
   state.heightmapValueBuf = null;
   const image = await loadImageElement(dataUrl);
   if (!image) return;
-  heightmapLayerCtx.clearRect(0, 0, state.width, state.height);
-  heightmapLayerCtx.drawImage(image, 0, 0);
-  const imageData = heightmapLayerCtx.getImageData(0, 0, state.width, state.height);
+  const decodeCanvas = document.createElement('canvas');
+  decodeCanvas.width = state.width;
+  decodeCanvas.height = state.height;
+  const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+  decodeCtx.imageSmoothingEnabled = false;
+  decodeCtx.drawImage(image, 0, 0);
+  releaseDecodedImage(image);
+  const rgba = decodeCtx.getImageData(0, 0, state.width, state.height).data;
   const values = new Uint8Array(state.width * state.height);
-  for (let source = 0, target = 0; source < imageData.data.length; source += 4, target++) {
-    const value = imageData.data[source];
-    values[target] = value;
-    imageData.data[source] = value;
-    imageData.data[source + 1] = value;
-    imageData.data[source + 2] = value;
-    imageData.data[source + 3] = 255;
+  for (let source = 0, target = 0; source < rgba.length; source += 4, target++) {
+    values[target] = rgba[source];
   }
-  state.heightmapImageData = imageData;
-  state.heightmapPixelBuf = imageData.data;
+  decodeCanvas.width = 1;
+  decodeCanvas.height = 1;
   state.heightmapValueBuf = values;
-  if (state.heightmapHueDisplay) refreshHeightmapDisplay();
-  else heightmapLayerCtx.putImageData(imageData, 0, 0);
+}
+
+function ensureHeightmapLayerSurface() {
+  if (!state.heightmapEditable || !state.heightmapValueBuf) return;
+  const resized = ensureCanvasSize(heightmapLayerCanvas);
+  if (!state.heightmapImageData ||
+      state.heightmapImageData.width !== state.width ||
+      state.heightmapImageData.height !== state.height) {
+    state.heightmapImageData = heightmapLayerCtx.createImageData(state.width, state.height);
+    state.heightmapPixelBuf = state.heightmapImageData.data;
+    refreshHeightmapDisplay();
+  } else if (resized) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  }
+}
+
+function releaseHeightmapLayerSurface() {
+  releaseCanvasSurface(heightmapLayerCanvas);
+  state.heightmapImageData = null;
+  state.heightmapPixelBuf = null;
 }
 
 const RIVER_COLORS = new Map([
@@ -457,16 +667,60 @@ function setRiverDisplayPixel(offset, index) {
     state.riversFullPixelBuf[offset + 2] = color[2];
     state.riversFullPixelBuf[offset + 3] = 255;
   }
-  if (index <= 11) {
-    const overlayColor = RIVER_COLORS.get(index) || color;
-    state.riversPixelBuf[offset] = overlayColor[0];
-    state.riversPixelBuf[offset + 1] = overlayColor[1];
-    state.riversPixelBuf[offset + 2] = overlayColor[2];
-    state.riversPixelBuf[offset + 3] = 255;
-  } else {
-    // 12..255 are non-river comment/background indices and are ignored by HOI4.
-    state.riversPixelBuf[offset + 3] = 0;
+  if (state.riversPixelBuf) {
+    if (index <= 11) {
+      const overlayColor = RIVER_COLORS.get(index) || color;
+      state.riversPixelBuf[offset] = overlayColor[0];
+      state.riversPixelBuf[offset + 1] = overlayColor[1];
+      state.riversPixelBuf[offset + 2] = overlayColor[2];
+      state.riversPixelBuf[offset + 3] = 255;
+    } else {
+      // 12..255 are non-river comment/background indices and are ignored by HOI4.
+      state.riversPixelBuf[offset + 3] = 0;
+    }
   }
+}
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function packRgba32(r, g, b, a = 255) {
+  return IS_LITTLE_ENDIAN
+    ? (((a << 24) | (b << 16) | (g << 8) | r) >>> 0)
+    : (((r << 24) | (g << 16) | (b << 8) | a) >>> 0);
+}
+
+function ensureRiversFullImageData() {
+  if (!state.riversEditable || !state.riversIndexBuf) return null;
+  if (state.riversFullImageData &&
+      state.riversFullImageData.width === state.width &&
+      state.riversFullImageData.height === state.height) {
+    return state.riversFullImageData;
+  }
+  const fullImageData = ctx.createImageData(state.width, state.height);
+  const dst = fullImageData.data;
+  const indices = state.riversIndexBuf;
+  const total = indices.length;
+  const lut32 = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = state.riversPalette[i] || RIVER_COLORS.get(i) || [0, 0, 0];
+    lut32[i] = packRgba32(c[0], c[1], c[2], 255);
+  }
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let idx = 0; idx < total; idx++) {
+      dst32[idx] = lut32[indices[idx]];
+    }
+  } else {
+    for (let idx = 0, off = 0; idx < total; idx++, off += 4) {
+      const c = state.riversPalette[indices[idx]] || RIVER_COLORS.get(indices[idx]) || [0, 0, 0];
+      dst[off] = c[0];
+      dst[off + 1] = c[1];
+      dst[off + 2] = c[2];
+      dst[off + 3] = 255;
+    }
+  }
+  state.riversFullImageData = fullImageData;
+  state.riversFullPixelBuf = dst;
+  return fullImageData;
 }
 
 async function loadRiversEditorData(indexDataUrl, palette = []) {
@@ -483,24 +737,62 @@ async function loadRiversEditorData(indexDataUrl, palette = []) {
   indexCanvas.width = state.width;
   indexCanvas.height = state.height;
   const indexCtx = indexCanvas.getContext('2d', { willReadFrequently: true });
+  indexCtx.imageSmoothingEnabled = false;
   indexCtx.drawImage(image, 0, 0);
+  releaseDecodedImage(image);
   const source = indexCtx.getImageData(0, 0, state.width, state.height).data;
-  const indices = new Uint8Array(state.width * state.height);
-  const imageData = riversLayerCtx.createImageData(state.width, state.height);
-  const fullImageData = riversLayerCtx.createImageData(state.width, state.height);
+  indexCanvas.width = 1;
+  indexCanvas.height = 1;
+  const total = state.width * state.height;
+  const indices = new Uint8Array(total);
+  const imageData = ctx.createImageData(state.width, state.height);
   state.riversImageData = imageData;
-  state.riversPixelBuf = imageData.data;
-  state.riversFullImageData = fullImageData;
-  state.riversFullPixelBuf = fullImageData.data;
-  for (let rgbaOffset = 0, indexOffset = 0;
-       rgbaOffset < source.length;
-       rgbaOffset += 4, indexOffset++) {
-    const index = source[rgbaOffset];
-    indices[indexOffset] = index;
-    setRiverDisplayPixel(rgbaOffset, index);
+  const dst = imageData.data;
+  state.riversPixelBuf = dst;
+  const overlayLut32 = new Uint32Array(256);
+  for (let i = 0; i <= 11; i++) {
+    const c = RIVER_COLORS.get(i) || palette[i] || [0, 0, 0];
+    overlayLut32[i] = packRgba32(c[0], c[1], c[2], 255);
+  }
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let idx = 0, rgbaOffset = 0; idx < total; idx++, rgbaOffset += 4) {
+      const rIdx = source[rgbaOffset];
+      indices[idx] = rIdx;
+      if (rIdx <= 11) dst32[idx] = overlayLut32[rIdx];
+    }
+  } else {
+    for (let rgbaOffset = 0, indexOffset = 0;
+         rgbaOffset < source.length;
+         rgbaOffset += 4, indexOffset++) {
+      const index = source[rgbaOffset];
+      indices[indexOffset] = index;
+      setRiverDisplayPixel(rgbaOffset, index);
+    }
   }
   state.riversIndexBuf = indices;
-  flushRiversCanvas();
+}
+
+function ensureSupplySelectionSurface() {
+  if (!state.loaded || !state.supplyEditable) return;
+  ensureCanvasSize(supplySelectionCanvas);
+  if (!state.supplySelectionImageData ||
+      state.supplySelectionImageData.width !== state.width ||
+      state.supplySelectionImageData.height !== state.height) {
+    state.supplySelectionImageData = supplySelectionCtx.createImageData(
+      state.width, state.height,
+    );
+    state.supplySelectionPixelBuf = state.supplySelectionImageData.data;
+    state.supplySelectionKey = '';
+  }
+}
+
+function releaseSupplySelectionSurface() {
+  releaseCanvasSurface(supplySelectionCanvas);
+  state.supplySelectionImageData = null;
+  state.supplySelectionPixelBuf = null;
+  state.supplySelectionKey = '';
+  prevSupplySelectionBounds = null;
 }
 
 function applyLayerVisibility(layerCanvas, enabled, opacityPercent) {
@@ -515,65 +807,91 @@ function refreshTerrainLayerVisibility() {
   const opacity = $('#layer-terrain-opacity');
   const readout = $('#layer-terrain-opacity-readout');
   if (!toggle || !opacity) return;
-  if (state.mode === 'terrain' && state.terrainEditable) {
-    applyLayerVisibility(terrainLayerCanvas, true, 100);
+  const opacityVal = parseInt(opacity.value, 10);
+  const inTerrainMode = state.mode === 'terrain' && state.terrainEditable;
+  const visible = Boolean(
+    state.loaded && state.terrainImageData &&
+    (inTerrainMode || (toggle.checked && opacityVal > 0))
+  );
+  if (visible) {
+    if (ensureCanvasSize(terrainLayerCanvas)) flushTerrainCanvas();
+    applyLayerVisibility(terrainLayerCanvas, true, inTerrainMode ? 100 : opacityVal);
   } else {
-    applyLayerVisibility(
-      terrainLayerCanvas,
-      toggle.checked,
-      parseInt(opacity.value, 10),
-    );
+    applyLayerVisibility(terrainLayerCanvas, false, opacityVal);
+    releaseCanvasSurface(terrainLayerCanvas);
   }
   if (readout) readout.textContent = `${opacity.value}%`;
 }
 
 function refreshSupportEditorLayers() {
-  heightmapLayerCanvas.style.opacity = (
-    state.mode === 'heightmap' && state.heightmapEditable ? '1' : '0'
-  );
-  if (state.mode === 'rivers' && state.riversEditable) {
-    if (state.riversDisplayMode !== 'full') flushRiversCanvas();
+  const inHeightmap = state.loaded && state.mode === 'heightmap' && state.heightmapEditable;
+  if (inHeightmap) {
+    ensureHeightmapLayerSurface();
+    heightmapLayerCanvas.style.opacity = '1';
+  } else {
+    heightmapLayerCanvas.style.opacity = '0';
+    releaseHeightmapLayerSurface();
+  }
+
+  const toggle = $('#layer-rivers-toggle');
+  const opacity = $('#layer-rivers-opacity');
+  const riversOpacityVal = opacity ? parseInt(opacity.value, 10) : 100;
+  if (state.loaded && state.mode === 'rivers' && state.riversEditable) {
+    ensureRiversFullImageData();
+    const resized = ensureCanvasSize(riversLayerCanvas);
+    if (resized || state.riversDisplayMode !== 'full') flushRiversCanvas();
     applyLayerVisibility(riversLayerCanvas, true, 100);
   } else {
-    if (state.riversDisplayMode !== 'overlay') flushRiversCanvas();
-    const toggle = $('#layer-rivers-toggle');
-    const opacity = $('#layer-rivers-opacity');
-    if (toggle && opacity) {
-      applyLayerVisibility(
-        riversLayerCanvas,
-        toggle.checked,
-        parseInt(opacity.value, 10),
-      );
+    state.riversFullImageData = null;
+    state.riversFullPixelBuf = null;
+    const riversVisible = Boolean(
+      state.loaded && state.riversImageData && toggle && toggle.checked && riversOpacityVal > 0
+    );
+    if (riversVisible) {
+      const resized = ensureCanvasSize(riversLayerCanvas);
+      if (resized || state.riversDisplayMode !== 'overlay') flushRiversCanvas();
+      applyLayerVisibility(riversLayerCanvas, true, riversOpacityVal);
+    } else {
+      if (toggle && opacity) applyLayerVisibility(riversLayerCanvas, false, riversOpacityVal);
+      releaseCanvasSurface(riversLayerCanvas);
+      state.riversDisplayMode = null;
     }
   }
+
+  const inSupply = Boolean(state.loaded && state.mode === 'supply' && state.supplyEditable);
   if (supplySvg) {
-    supplySvg.style.display = (
-      state.mode === 'supply' && state.supplyEditable ? 'block' : 'none'
-    );
+    supplySvg.style.display = inSupply ? 'block' : 'none';
   }
   if (supplySelectionCanvas) {
-    supplySelectionCanvas.style.opacity = (
-      state.mode === 'supply' && state.supplyEditable ? '1' : '0'
-    );
+    if (inSupply) {
+      supplySelectionCanvas.style.opacity = '1';
+      if (state.supplyRailDraft.length > 0) {
+        ensureSupplySelectionSurface();
+        renderSupplyProvinceSelection();
+      }
+    } else {
+      supplySelectionCanvas.style.opacity = '0';
+      releaseSupplySelectionSurface();
+    }
   }
 }
 
 function updateSupportBrushPreview(clientX, clientY) {
-  const preview = $('#support-brush-preview');
-  const area = $('#canvas-area');
-  if (!preview || !area || state.mode !== 'heightmap' ||
+  const preview = supportBrushPreviewEl;
+  if (!preview || !canvasAreaEl || state.mode !== 'heightmap' ||
       !state.heightmapEditable || state.tool !== 'brush') {
-    if (preview) preview.style.display = 'none';
+    if (preview && preview.style.display !== 'none') preview.style.display = 'none';
     return;
   }
-  const [x, y] = screenToPixel(clientX, clientY);
+  const rect = getCanvasAreaRect();
+  const x = Math.floor((clientX - rect.left - state.panX) / state.zoom);
+  const y = Math.floor((clientY - rect.top - state.panY) / state.zoom);
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
-    preview.style.display = 'none';
+    if (preview.style.display !== 'none') preview.style.display = 'none';
     return;
   }
-  const rect = area.getBoundingClientRect();
   const diameter = Math.max(2, heightmapBrushSettings().radius * 2 * state.zoom);
-  preview.style.display = 'block';
+  if (preview.style.display !== 'block') preview.style.display = 'block';
   preview.style.width = `${diameter}px`;
   preview.style.height = `${diameter}px`;
   preview.style.left = `${clientX - rect.left - diameter / 2}px`;
@@ -592,8 +910,13 @@ function cloneSupplyNetwork() {
 
 function provinceIdAtPixel(x, y) {
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return null;
-  const [r, g, b] = getPixel(x, y);
-  return state.rgbToProvinceId.get(`${r},${g},${b}`) ?? null;
+  if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
+    const pid = state.pixelProvinceIds[y * state.width + x];
+    return pid > 0 ? pid : null;
+  }
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  return state.rgbToProvinceId.get(`${buf[off]},${buf[off + 1]},${buf[off + 2]}`) ?? null;
 }
 
 function supplyPointForProvince(provinceId) {
@@ -601,52 +924,228 @@ function supplyPointForProvince(provinceId) {
     state.supplyTemporaryPoints.get(provinceId) || null;
 }
 
-async function ensureSupplyCentroids() {
+let supplyRoutesLayer = null;
+let supplyDraftLayer = null;
+let supplyHubsLayer = null;
+let supplyWarningsLayer = null;
+let supplyHubCircles = [];
+let supplyWarningZoomItems = [];
+let prevSupplySelectedIndex = null;
+let prevSupplySelectionBounds = null;
+let supplyRoutesRendered = false;
+let supplyCentroidsPromise = null;
+
+function resetSupplySvgCache() {
+  if (supplySvg) {
+    supplySvg.replaceChildren();
+    supplySvg._shiftedLines = [];
+    supplySvg._routeGroups = new Map();
+  }
+  supplyRoutesLayer = null;
+  supplyDraftLayer = null;
+  supplyHubsLayer = null;
+  supplyWarningsLayer = null;
+  supplyHubCircles = [];
+  supplyWarningZoomItems = [];
+  prevSupplySelectedIndex = null;
+  prevSupplySelectionBounds = null;
+  supplyRoutesRendered = false;
+}
+
+function invalidateSupplyCentroids() {
+  state.supplyCentroids = null;
+  supplyCentroidsPromise = null;
+  supplyRoutesRendered = false;
+  if (window.AdjMode?.invalidateCentroids) window.AdjMode.invalidateCentroids();
+}
+
+function ensureSupplySvgLayers() {
+  if (!supplySvg) return false;
+  if (supplyRoutesLayer && supplyRoutesLayer.parentNode === supplySvg) {
+    return true;
+  }
+  const ns = 'http://www.w3.org/2000/svg';
+  supplySvg.setAttribute('width', String(state.width));
+  supplySvg.setAttribute('height', String(state.height));
+  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
+  supplySvg.replaceChildren();
+  supplyRoutesLayer = document.createElementNS(ns, 'g');
+  supplyRoutesLayer.id = 'supply-routes-layer';
+  supplyDraftLayer = document.createElementNS(ns, 'g');
+  supplyDraftLayer.id = 'supply-draft-layer';
+  supplyHubsLayer = document.createElementNS(ns, 'g');
+  supplyHubsLayer.id = 'supply-hubs-layer';
+  supplyWarningsLayer = document.createElementNS(ns, 'g');
+  supplyWarningsLayer.id = 'supply-warnings-layer';
+  supplySvg.append(
+    supplyRoutesLayer,
+    supplyDraftLayer,
+    supplyHubsLayer,
+    supplyWarningsLayer,
+  );
+  supplyHubCircles = [];
+  supplyWarningZoomItems = [];
+  prevSupplySelectedIndex = null;
+  supplyRoutesRendered = false;
+  return true;
+}
+
+async function ensureSupplyCentroids(renderWhenDone = true) {
   if (state.supplyCentroids) return state.supplyCentroids;
+  if (supplyCentroidsPromise) return supplyCentroidsPromise;
   const readout = $('#supply-edit-readout');
   if (readout) readout.textContent = '기존 보급망 위치 계산 중…';
-  try {
-    const result = await window.pywebview.api.get_province_centroids();
-    state.supplyCentroids = result && result.ok ? (result.centroids || {}) : {};
-  } catch (error) {
-    console.error('supply centroid load failed', error);
-    state.supplyCentroids = {};
+  supplyCentroidsPromise = (async () => {
+    try {
+      const result = await window.pywebview.api.get_province_centroids();
+      state.supplyCentroids = result && result.ok ? (result.centroids || {}) : {};
+    } catch (error) {
+      console.error('supply centroid load failed', error);
+      state.supplyCentroids = {};
+    } finally {
+      supplyCentroidsPromise = null;
+    }
+    if (renderWhenDone && state.mode === 'supply') {
+      renderSupplyOverlay();
+    }
+    if (readout && state.mode === 'supply' && state.supplyRailDraft.length === 0) {
+      readout.textContent = '좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1';
+    }
+    return state.supplyCentroids;
+  })();
+  return supplyCentroidsPromise;
+}
+
+async function enterSupplyMode() {
+  refreshSupplyRailList();
+  const needCentroids = !state.supplyCentroids;
+  const needWarnings = !state.supplyWarningsLoaded;
+  if (!needCentroids && !needWarnings) {
+    if (!supplyRoutesRendered) renderSupplyOverlay();
+    else {
+      renderSupplyDraftAndSelectionOnly();
+      if (state.supplyRenderedZoom !== state.zoom) {
+        applySupplyZoomUpdates(Math.max(state.zoom, 0.05));
+      }
+    }
+    return;
   }
-  renderSupplyOverlay();
-  if (readout && state.mode === 'supply' && state.supplyRailDraft.length === 0) {
-    readout.textContent = '좌클릭 경로 연결 · 우클릭 허브 추가 · Shift+좌클릭 허브/철도 삭제 · 철도 좌/우클릭: 레벨 +1/−1';
+  const tasks = [];
+  if (needCentroids) tasks.push(ensureSupplyCentroids(false));
+  if (needWarnings) tasks.push(refreshSupplyWarnings(false));
+  else if (!supplyRoutesRendered && state.supplyCentroids) renderSupplyOverlay();
+  await Promise.all(tasks);
+  if (state.mode === 'supply') {
+    renderSupplyOverlay();
   }
-  return state.supplyCentroids;
 }
 
 function renderSupplyProvinceSelection() {
-  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf || !state.pixelBuf) return;
+  if (!state.pixelBuf || state.mode !== 'supply') return;
   const selectionKey = state.supplyRailDraft.join(',');
   if (selectionKey === state.supplySelectionKey) return;
-  const selectedColors = new Set();
-  for (const provinceId of state.supplyRailDraft) {
-    const rgb = state.provinceRgbById.get(provinceId);
-    if (rgb) selectedColors.add((rgb[0] << 16) | (rgb[1] << 8) | rgb[2]);
+  if (state.supplyRailDraft.length === 0 && !state.supplySelectionImageData) {
+    state.supplySelectionKey = '';
+    return;
   }
+  ensureSupplySelectionSurface();
+  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf) return;
+
+  const w = state.width;
+  const h = state.height;
   const output = state.supplySelectionPixelBuf;
-  const source = state.pixelBuf;
-  for (let offset = 0; offset < source.length; offset += 4) {
-    const packed = (source[offset] << 16) | (source[offset + 1] << 8) | source[offset + 2];
-    if (selectedColors.has(packed)) {
-      output[offset] = 255;
-      output[offset + 1] = 199;
-      output[offset + 2] = 42;
-      output[offset + 3] = 150;
+  const dst32 = output.byteOffset % 4 === 0
+    ? new Uint32Array(output.buffer, output.byteOffset, w * h)
+    : null;
+  const highlight32 = packRgba32(255, 199, 42, 150);
+
+  let dirtyBounds = prevSupplySelectionBounds
+    ? { ...prevSupplySelectionBounds }
+    : null;
+
+  if (prevSupplySelectionBounds) {
+    const px0 = Math.max(0, prevSupplySelectionBounds.minX);
+    const py0 = Math.max(0, prevSupplySelectionBounds.minY);
+    const px1 = Math.min(w - 1, prevSupplySelectionBounds.maxX);
+    const py1 = Math.min(h - 1, prevSupplySelectionBounds.maxY);
+    if (dst32) {
+      for (let y = py0; y <= py1; y++) {
+        dst32.fill(0, y * w + px0, y * w + px1 + 1);
+      }
     } else {
-      output[offset + 3] = 0;
+      for (let y = py0; y <= py1; y++) {
+        for (let x = px0; x <= px1; x++) output[(y * w + x) * 4 + 3] = 0;
+      }
+    }
+    prevSupplySelectionBounds = null;
+  }
+
+  let curBounds = null;
+  if (state.supplyRailDraft.length > 0) {
+    const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+    const boundsData = ensureProvincePixelBounds();
+    const selectedFlags = new Uint8Array(maxPid + 1);
+    let uMinX = w, uMinY = h, uMaxX = -1, uMaxY = -1;
+    for (const provinceId of state.supplyRailDraft) {
+      if (provinceId > 0 && provinceId <= maxPid) {
+        selectedFlags[provinceId] = 1;
+        const bOff = provinceId * 4;
+        const pMaxX = boundsData[bOff + 2];
+        if (pMaxX >= 0) {
+          if (boundsData[bOff] < uMinX) uMinX = boundsData[bOff];
+          if (boundsData[bOff + 1] < uMinY) uMinY = boundsData[bOff + 1];
+          if (pMaxX > uMaxX) uMaxX = pMaxX;
+          if (boundsData[bOff + 3] > uMaxY) uMaxY = boundsData[bOff + 3];
+        }
+      }
+    }
+    if (uMaxX >= uMinX && uMaxY >= uMinY) {
+      curBounds = { minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY };
+      prevSupplySelectionBounds = curBounds;
+      dirtyBounds = mergeBoundsInto(dirtyBounds, curBounds);
+      if (dst32) {
+        for (let y = uMinY; y <= uMaxY; y++) {
+          const rowBase = y * w;
+          for (let x = uMinX; x <= uMaxX; x++) {
+            const idx = rowBase + x;
+            if (selectedFlags[pids[idx]]) dst32[idx] = highlight32;
+          }
+        }
+      } else {
+        for (let y = uMinY; y <= uMaxY; y++) {
+          const rowBase = y * w;
+          for (let x = uMinX; x <= uMaxX; x++) {
+            const idx = rowBase + x;
+            if (!selectedFlags[pids[idx]]) continue;
+            const off = idx * 4;
+            output[off] = 255;
+            output[off + 1] = 199;
+            output[off + 2] = 42;
+            output[off + 3] = 150;
+          }
+        }
+      }
     }
   }
-  supplySelectionCtx.putImageData(state.supplySelectionImageData, 0, 0);
+
+  if (dirtyBounds) {
+    const dx0 = Math.max(0, dirtyBounds.minX);
+    const dy0 = Math.max(0, dirtyBounds.minY);
+    const dw = Math.min(w - 1, dirtyBounds.maxX) - dx0 + 1;
+    const dh = Math.min(h - 1, dirtyBounds.maxY) - dy0 + 1;
+    if (dw > 0 && dh > 0) {
+      supplySelectionCtx.putImageData(
+        state.supplySelectionImageData, 0, 0, dx0, dy0, dw, dh,
+      );
+    }
+  }
   state.supplySelectionKey = selectionKey;
 }
 
 function paintSupplySelectionSeeds(seeds) {
-  if (!seeds.length || !state.supplySelectionImageData || !state.pixelBuf) return;
+  if (!seeds.length || !state.pixelBuf) return;
+  ensureSupplySelectionSurface();
+  if (!state.supplySelectionImageData || !state.supplySelectionPixelBuf) return;
   const source = state.pixelBuf;
   const output = state.supplySelectionPixelBuf;
   let minX = state.width, minY = state.height, maxX = -1, maxY = -1;
@@ -665,13 +1164,15 @@ function paintSupplySelectionSeeds(seeds) {
           source[offset] !== targetR || source[offset + 1] !== targetG ||
           source[offset + 2] !== targetB) continue;
       const x = pixel % state.width;
-      const y = Math.floor(pixel / state.width);
+      const y = (pixel / state.width) | 0;
       output[offset] = 255;
       output[offset + 1] = 199;
       output[offset + 2] = 42;
       output[offset + 3] = 150;
-      minX = Math.min(minX, x); minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
       if (x > 0) stack.push(pixel - 1);
       if (x + 1 < state.width) stack.push(pixel + 1);
       if (y > 0) stack.push(pixel - state.width);
@@ -679,6 +1180,10 @@ function paintSupplySelectionSeeds(seeds) {
     }
   }
   if (maxX >= minX && maxY >= minY) {
+    prevSupplySelectionBounds = mergeBoundsInto(
+      prevSupplySelectionBounds,
+      { minX, minY, maxX, maxY },
+    );
     supplySelectionCtx.putImageData(
       state.supplySelectionImageData, 0, 0,
       minX, minY, maxX - minX + 1, maxY - minY + 1,
@@ -687,16 +1192,13 @@ function paintSupplySelectionSeeds(seeds) {
   state.supplySelectionKey = state.supplyRailDraft.join(',');
 }
 
-function refreshSupplyRailList() {
+function syncSupplyRailSelectState() {
   const select = $('#supply-rail-list');
   if (!select) return;
-  select.innerHTML = '<option value="">철도 선택…</option>' + state.railways.map((railway, index) =>
-    `<option value="${index}">철도 ${index + 1} · Lv.${railway.level} · ${railway.provinces.length}개</option>`
-  ).join('');
   if (state.railways.length === 0) {
-    select.innerHTML = '<option value="">철도 없음</option>';
     select.disabled = true;
     $('#btn-supply-rail-delete').disabled = true;
+    select.value = '';
   } else {
     select.disabled = false;
     $('#btn-supply-rail-delete').disabled = state.supplyEditingRailIndex === null;
@@ -707,29 +1209,109 @@ function refreshSupplyRailList() {
   }
 }
 
-function renderSupplyOverlay() {
-  if (!supplySvg) return;
-  supplySvg.setAttribute('width', String(state.width));
-  supplySvg.setAttribute('height', String(state.height));
-  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
-  supplySvg.replaceChildren();
-  const ns = 'http://www.w3.org/2000/svg';
-  refreshSupplyRailList();
-  const selectedIndex = state.supplyEditingRailIndex;
-  renderRailwayDisplay(supplySvg, state.railways, supplyPointForProvince,
-    Math.max(state.zoom, 0.05), selectedIndex, handleSupplyRailPointer);
-  state.supplyRenderedZoom = state.zoom;
+function refreshSupplyRailList() {
+  const select = $('#supply-rail-list');
+  if (!select) return;
+  if (state.railways.length === 0) {
+    select.innerHTML = '<option value="">철도 없음</option>';
+    syncSupplyRailSelectState();
+    return;
+  }
+  const parts = new Array(state.railways.length + 1);
+  parts[0] = '<option value="">철도 선택…</option>';
+  for (let i = 0; i < state.railways.length; i++) {
+    const railway = state.railways[i];
+    parts[i + 1] = `<option value="${i}">철도 ${i + 1} · Lv.${railway.level} · ${railway.provinces.length}개</option>`;
+  }
+  select.innerHTML = parts.join('');
+  syncSupplyRailSelectState();
+}
+
+function renderSupplyDraftLayer() {
+  if (!ensureSupplySvgLayers()) return;
+  supplyDraftLayer.replaceChildren();
   if (state.supplyRailDraft.length > 0) {
+    const ns = 'http://www.w3.org/2000/svg';
     const points = state.supplyRailDraft
       .map(supplyPointForProvince)
       .filter(Boolean);
     if (points.length > 0) {
       const draft = document.createElementNS(ns, 'polyline');
-      draft.setAttribute('points', points.map(point => point.join(',')).join(' '));
+      draft.setAttribute('points', points.map(point => `${point[0]},${point[1]}`).join(' '));
       draft.setAttribute('class', 'supply-rail supply-rail-draft');
-      supplySvg.appendChild(draft);
+      supplyDraftLayer.appendChild(draft);
     }
   }
+}
+
+function syncSupplyRouteSelectionHighlight() {
+  const nextIndex = state.supplyEditingRailIndex;
+  if (prevSupplySelectedIndex === nextIndex) return;
+  const routeGroups = supplySvg?._routeGroups;
+  if (routeGroups) {
+    if (prevSupplySelectedIndex !== null) {
+      const prevGroup = routeGroups.get(prevSupplySelectedIndex);
+      if (prevGroup?._lines) {
+        for (const line of prevGroup._lines) line.style.filter = '';
+      }
+    }
+    if (nextIndex !== null) {
+      const nextGroup = routeGroups.get(nextIndex);
+      if (nextGroup?._lines) {
+        for (const line of nextGroup._lines) line.style.filter = 'drop-shadow(0 0 2px white)';
+      }
+    }
+  }
+  prevSupplySelectedIndex = nextIndex;
+}
+
+function renderSupplyDraftAndSelectionOnly() {
+  if (!supplyRoutesRendered) {
+    renderSupplyOverlay();
+    return;
+  }
+  syncSupplyRailSelectState();
+  syncSupplyRouteSelectionHighlight();
+  renderSupplyDraftLayer();
+  renderSupplyProvinceSelection();
+}
+
+function updateSupplyRailLevelInPlace(index, level) {
+  if (!supplyRoutesRendered || !supplySvg?._routeGroups?.has(index)) {
+    renderSupplyOverlay();
+    return;
+  }
+  const group = supplySvg._routeGroups.get(index);
+  if (group._titleEl) {
+    group._titleEl.textContent = `철도 ${index + 1} · Lv.${level} · 좌클릭 +1 / 우클릭 −1 · Shift+좌클릭 삭제`;
+  }
+  const strokeWidthStr = String(2 + level * 0.5);
+  const labelText = `Lv.${level}`;
+  if (group._lines) {
+    for (const line of group._lines) line.style.strokeWidth = strokeWidthStr;
+  }
+  if (group._labels) {
+    for (const label of group._labels) label.textContent = labelText;
+  }
+  const select = $('#supply-rail-list');
+  const option = select?.options?.[index + 1];
+  if (option && state.railways[index]) {
+    option.textContent = `철도 ${index + 1} · Lv.${level} · ${state.railways[index].provinces.length}개`;
+  }
+  renderSupplyWarningsOnly();
+}
+
+function renderSupplyHubsOnly() {
+  if (!supplyRoutesRendered) {
+    renderSupplyOverlay();
+    return;
+  }
+  ensureSupplySvgLayers();
+  const ns = 'http://www.w3.org/2000/svg';
+  supplyHubsLayer.replaceChildren();
+  supplyHubCircles = [];
+  const frag = document.createDocumentFragment();
+  const hubRadius = String(6 / Math.max(state.zoom, 0.05));
   for (const node of state.supplyNodes) {
     const point = supplyPointForProvince(node.province);
     if (!point) continue;
@@ -738,7 +1320,7 @@ function renderSupplyOverlay() {
     circle.dataset.provinceId = String(node.province);
     circle.setAttribute('cx', String(point[0]));
     circle.setAttribute('cy', String(point[1]));
-    circle.setAttribute('r', String(6 / Math.max(state.zoom, 0.05)));
+    circle.setAttribute('r', hubRadius);
     circle.addEventListener('mousedown', event => {
       if (state.mode !== 'supply') return;
       event.preventDefault();
@@ -752,9 +1334,92 @@ function renderSupplyOverlay() {
     const title = document.createElementNS(ns, 'title');
     title.textContent = `보급허브 ${node.province} · Shift+좌클릭 삭제`;
     circle.appendChild(title);
-    supplySvg.appendChild(circle);
+    supplyHubCircles.push(circle);
+    frag.appendChild(circle);
   }
-  renderSupplyWarnings(ns);
+  supplyHubsLayer.appendChild(frag);
+}
+
+function renderSupplyWarningsOnly() {
+  if (!ensureSupplySvgLayers()) return;
+  const ns = 'http://www.w3.org/2000/svg';
+  supplyWarningsLayer.replaceChildren();
+  supplyWarningZoomItems = [];
+  if (!state.supplyWarnings.length) return;
+  const frag = document.createDocumentFragment();
+  const zoom = Math.max(state.zoom, 0.05);
+  const rStr = String(8 / zoom);
+  const yStr = String(3.5 / zoom);
+  const fsStr = String(11 / zoom);
+  for (const warning of state.supplyWarnings) {
+    const fromPoint = warning.from !== undefined
+      ? supplyPointForProvince(warning.from) : null;
+    const toPoint = warning.to !== undefined
+      ? supplyPointForProvince(warning.to) : null;
+    const provincePoint = warning.province !== undefined
+      ? supplyPointForProvince(warning.province) : null;
+    let markerPoint = provincePoint;
+    if (fromPoint && toPoint) {
+      const segment = document.createElementNS(ns, 'line');
+      segment.setAttribute('class', 'supply-warning-segment');
+      segment.setAttribute('x1', String(fromPoint[0]));
+      segment.setAttribute('y1', String(fromPoint[1]));
+      segment.setAttribute('x2', String(toPoint[0]));
+      segment.setAttribute('y2', String(toPoint[1]));
+      const title = document.createElementNS(ns, 'title');
+      title.textContent = supplyIssueLabel(warning);
+      segment.appendChild(title);
+      frag.appendChild(segment);
+      markerPoint = [
+        (fromPoint[0] + toPoint[0]) / 2,
+        (fromPoint[1] + toPoint[1]) / 2,
+      ];
+    }
+    if (!markerPoint) continue;
+    const marker = document.createElementNS(ns, 'g');
+    marker.setAttribute('class', 'supply-warning-icon');
+    marker.setAttribute('transform', `translate(${markerPoint[0]} ${markerPoint[1]})`);
+    const circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('r', rStr);
+    const text = document.createElementNS(ns, 'text');
+    text.setAttribute('x', '0');
+    text.setAttribute('y', yStr);
+    text.setAttribute('font-size', fsStr);
+    text.textContent = '!';
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = supplyIssueLabel(warning);
+    marker.append(circle, text, title);
+    supplyWarningZoomItems.push({ circle, text });
+    frag.appendChild(marker);
+  }
+  supplyWarningsLayer.appendChild(frag);
+}
+
+function renderSupplyOverlay() {
+  if (!supplySvg) return;
+  ensureSupplySvgLayers();
+  supplySvg.setAttribute('width', String(state.width));
+  supplySvg.setAttribute('height', String(state.height));
+  supplySvg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
+  supplyRoutesLayer.replaceChildren();
+  refreshSupplyRailList();
+  const selectedIndex = state.supplyEditingRailIndex;
+  const safeZoom = Math.max(state.zoom, 0.05);
+  renderRailwayDisplay(
+    supplyRoutesLayer,
+    state.railways,
+    supplyPointForProvince,
+    safeZoom,
+    selectedIndex,
+    handleSupplyRailPointer,
+    supplySvg,
+  );
+  prevSupplySelectedIndex = selectedIndex;
+  supplyRoutesRendered = Boolean(state.supplyCentroids || state.railways.length === 0);
+  state.supplyRenderedZoom = state.zoom;
+  renderSupplyDraftLayer();
+  renderSupplyHubsOnly();
+  renderSupplyWarningsOnly();
   renderSupplyProvinceSelection();
 }
 
@@ -774,50 +1439,6 @@ function supplyIssueLabel(issue) {
   }
   if (issue?.province !== undefined) return `${label} (${issue.province})`;
   return label;
-}
-
-function renderSupplyWarnings(ns) {
-  for (const warning of state.supplyWarnings) {
-    const fromPoint = warning.from !== undefined
-      ? supplyPointForProvince(warning.from) : null;
-    const toPoint = warning.to !== undefined
-      ? supplyPointForProvince(warning.to) : null;
-    const provincePoint = warning.province !== undefined
-      ? supplyPointForProvince(warning.province) : null;
-    let markerPoint = provincePoint;
-    if (fromPoint && toPoint) {
-      const segment = document.createElementNS(ns, 'line');
-      segment.setAttribute('class', 'supply-warning-segment');
-      segment.setAttribute('x1', String(fromPoint[0]));
-      segment.setAttribute('y1', String(fromPoint[1]));
-      segment.setAttribute('x2', String(toPoint[0]));
-      segment.setAttribute('y2', String(toPoint[1]));
-      const title = document.createElementNS(ns, 'title');
-      title.textContent = supplyIssueLabel(warning);
-      segment.appendChild(title);
-      supplySvg.appendChild(segment);
-      markerPoint = [
-        (fromPoint[0] + toPoint[0]) / 2,
-        (fromPoint[1] + toPoint[1]) / 2,
-      ];
-    }
-    if (!markerPoint) continue;
-    const zoom = Math.max(state.zoom, 0.05);
-    const marker = document.createElementNS(ns, 'g');
-    marker.setAttribute('class', 'supply-warning-icon');
-    marker.setAttribute('transform', `translate(${markerPoint[0]} ${markerPoint[1]})`);
-    const circle = document.createElementNS(ns, 'circle');
-    circle.setAttribute('r', String(8 / zoom));
-    const text = document.createElementNS(ns, 'text');
-    text.setAttribute('x', '0');
-    text.setAttribute('y', String(3.5 / zoom));
-    text.setAttribute('font-size', String(11 / zoom));
-    text.textContent = '!';
-    const title = document.createElementNS(ns, 'title');
-    title.textContent = supplyIssueLabel(warning);
-    marker.append(circle, text, title);
-    supplySvg.appendChild(marker);
-  }
 }
 
 function isRailSupplyWarning(warning) {
@@ -854,18 +1475,32 @@ function insertSupplyRailWarnings(index, warnings = []) {
   state.supplyWarnings.push(...warnings.map(warning => ({ ...warning, index })));
 }
 
-async function refreshSupplyWarnings() {
-  try {
-    const result = await window.pywebview.api.validate_supply_network();
-    if (!result || !result.ok) return;
-    state.supplyWarnings = [
-      ...(result.issues || []),
-      ...(result.warnings || []),
-    ];
-    state.supplyWarningsLoaded = true;
-    renderSupplyOverlay();
-  } catch (error) {
-    console.error('supply validation failed', error);
+let supplyWarningsPromise = null;
+
+async function refreshSupplyWarnings(renderWhenDone = true) {
+  if (!supplyWarningsPromise) {
+    supplyWarningsPromise = (async () => {
+      try {
+        const result = await window.pywebview.api.validate_supply_network();
+        if (!result || !result.ok) return false;
+        state.supplyWarnings = [
+          ...(result.issues || []),
+          ...(result.warnings || []),
+        ];
+        state.supplyWarningsLoaded = true;
+        return true;
+      } catch (error) {
+        console.error('supply validation failed', error);
+        return false;
+      } finally {
+        supplyWarningsPromise = null;
+      }
+    })();
+  }
+  const ok = await supplyWarningsPromise;
+  if (ok && renderWhenDone && state.mode === 'supply') {
+    if (supplyRoutesRendered) renderSupplyWarningsOnly();
+    else renderSupplyOverlay();
   }
 }
 
@@ -915,7 +1550,7 @@ async function handleSupplyHubClick(x, y, remove = false, provinceId = provinceI
   }
   state.redoStack = [];
   updateUndoButtons();
-  renderSupplyOverlay();
+  renderSupplyHubsOnly();
   $('#supply-edit-readout').textContent =
     `보급 허브 ${remove ? '삭제' : '추가'} 완료 · 프로빈스 ${provinceId}`;
   setStatus(`보급 허브 ${remove ? '삭제' : '추가'}: 프로빈스 ${provinceId}`);
@@ -930,7 +1565,7 @@ function appendSupplyRailProvince(x, y) {
   $('#supply-edit-readout').textContent =
     `${state.supplyEditingRailIndex === null ? '새 철도' : `철도 ${state.supplyEditingRailIndex + 1} 편집`} · ` +
     `${state.supplyRailDraft.length}개 프로빈스 선택`;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
 }
 
 function handleSupplyRailClick(x, y) {
@@ -938,7 +1573,7 @@ function handleSupplyRailClick(x, y) {
   const provinceId = provinceIdAtPixel(x, y);
   if (provinceId === null) return;
   const rgb = state.provinceRgbById.get(provinceId);
-  const colorKey = rgb?.join(',');
+  const colorKey = rgb ? `${rgb[0]},${rgb[1]},${rgb[2]}` : '';
   if (!rgb || state.seaRgbSet.has(colorKey) || state.lakeRgbSet.has(colorKey) ||
       !state.assignments.has(provinceId)) {
     setStatus('철도는 스테이트에 할당된 육지 프로빈스에서 연결하세요.');
@@ -947,7 +1582,7 @@ function handleSupplyRailClick(x, y) {
   const previousPosition = state.supplyRailDraft.indexOf(provinceId);
   if (previousPosition >= 0) {
     state.supplyRailDraft = state.supplyRailDraft.slice(0, previousPosition + 1);
-    renderSupplyOverlay();
+    renderSupplyDraftAndSelectionOnly();
   } else if (state.supplyRailDraft.length) {
     const start = state.supplyRailAnchor || supplyPointForProvince(state.supplyRailDraft.at(-1));
     if (!start) {setStatus('경로 시작 위치를 계산 중입니다. 잠시 후 다시 클릭하세요.'); return;}
@@ -992,7 +1627,7 @@ async function changeSupplyRailLevel(index, delta) {
     state.redoStack = [];
     if (state.supplyEditingRailIndex === index) $('#supply-rail-level').value = String(level);
     updateUndoButtons();
-    renderSupplyOverlay();
+    updateSupplyRailLevelInPlace(index, level);
     $('#supply-edit-readout').textContent = `철도 ${index + 1} · Lv.${before.level} → Lv.${level}`;
     setStatus(`철도 ${index + 1} 레벨 변경: ${level}`);
   } catch (error) {
@@ -1014,7 +1649,8 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
   while (safety-- > 0) {
     const provinceId = provinceIdAtPixel(x, y);
     const rgb = state.provinceRgbById.get(provinceId);
-    if (!rgb || state.seaRgbSet.has(rgb.join(',')) || state.lakeRgbSet.has(rgb.join(',')) ||
+    const colorKey = rgb ? `${rgb[0]},${rgb[1]},${rgb[2]}` : '';
+    if (!rgb || state.seaRgbSet.has(colorKey) || state.lakeRgbSet.has(colorKey) ||
         !state.assignments.has(provinceId)) {
       setStatus('연결 구간이 바다·미등록·미할당 프로빈스를 지납니다. 다른 지점을 선택하세요.');
       return false;
@@ -1026,8 +1662,6 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
       selectionSeeds.push([x, y]);
     }
     if (x === x1 && y === y1) break;
-    // A 4-connected supercover path never jumps diagonally across a corner,
-    // so every province transition actually follows painted map pixels.
     if ((1 + 2 * steppedX) * dy < (1 + 2 * steppedY) * dx) {
       x += sx;
       steppedX += 1;
@@ -1044,7 +1678,7 @@ function appendSupplyRailLine(x0, y0, x1, y1) {
     $('#supply-edit-readout').textContent =
       `${state.supplyEditingRailIndex === null ? '새 철도' : `철도 ${state.supplyEditingRailIndex + 1} 편집`} · ` +
       `${state.supplyRailDraft.length}개 프로빈스 선택`;
-    renderSupplyOverlay();
+    renderSupplyDraftAndSelectionOnly();
   }
   return true;
 }
@@ -1060,7 +1694,7 @@ function beginSupplyRailEdit(index) {
   $('#supply-rail-list').value = String(index);
   $('#supply-edit-readout').textContent =
     `철도 ${index + 1} 편집 중 · 경로의 프로빈스를 클릭해 뒤 구간을 줄이거나 새 지점으로 연장 · 적용으로 확정`;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
 }
 
 function cancelSupplyRailway(announce = true) {
@@ -1068,7 +1702,7 @@ function cancelSupplyRailway(announce = true) {
   state.supplyRailAnchor = null;
   state.supplyRailDraft = [];
   state.supplyEditingRailIndex = null;
-  renderSupplyOverlay();
+  renderSupplyDraftAndSelectionOnly();
   if (announce) {
     $('#supply-edit-readout').textContent = '철도 편집 취소 · 좌클릭으로 새 경로 작성';
   }
@@ -1201,50 +1835,52 @@ async function deleteSupplyRailway(index) {
   setStatus(`철도 ${index + 1} 삭제 완료`);
 }
 
+function applySupplyZoomUpdates(safeZoom) {
+  const hubR = String(6 / safeZoom);
+  for (let i = 0; i < supplyHubCircles.length; i++) {
+    supplyHubCircles[i].setAttribute('r', hubR);
+  }
+  updateRailwayDisplayZoom(supplySvg, safeZoom);
+  if (supplyWarningZoomItems.length > 0) {
+    const warnR = String(8 / safeZoom);
+    const warnY = String(3.5 / safeZoom);
+    const warnFs = String(11 / safeZoom);
+    for (let i = 0; i < supplyWarningZoomItems.length; i++) {
+      const item = supplyWarningZoomItems[i];
+      item.circle.setAttribute('r', warnR);
+      item.text.setAttribute('y', warnY);
+      item.text.setAttribute('font-size', warnFs);
+    }
+  }
+  state.supplyRenderedZoom = state.zoom;
+}
+
 function applyTransform() {
-  buildingEditor.view.schedule();
+  if (buildingEditor.active) buildingEditor.view.schedule();
   const t = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
-  canvas.style.transformOrigin = '0 0';
   canvas.style.transform = t;
-  overlayCanvas.style.transformOrigin = '0 0';
   overlayCanvas.style.transform = t;
-  protectCanvas.style.transformOrigin = '0 0';
   protectCanvas.style.transform = t;
-  riversLayerCanvas.style.transformOrigin = '0 0';
   riversLayerCanvas.style.transform = t;
-  heightmapLayerCanvas.style.transformOrigin = '0 0';
   heightmapLayerCanvas.style.transform = t;
-  supplySvg.style.transformOrigin = '0 0';
   supplySvg.style.transform = t;
-  supplySelectionCanvas.style.transformOrigin = '0 0';
   supplySelectionCanvas.style.transform = t;
-  provinceMoveHoleCanvas.style.transformOrigin = '0 0';
   provinceMoveHoleCanvas.style.transform = t;
   applyProvinceMoveCanvasTransform();
   applySupportLassoCanvasTransform();
-  supplySvg.querySelectorAll('.supply-hub').forEach(circle => {
-    circle.setAttribute('r', String(6 / state.zoom));
-  });
   if (state.mode === 'supply' && state.supplyRenderedZoom !== state.zoom) {
-    updateRailwayDisplayZoom(supplySvg, Math.max(state.zoom, 0.05));
-    state.supplyRenderedZoom = state.zoom;
+    applySupplyZoomUpdates(Math.max(state.zoom, 0.05));
   }
-  supplySvg.querySelectorAll('.supply-warning-icon circle').forEach(circle => {
-    circle.setAttribute('r', String(8 / state.zoom));
-  });
-  supplySvg.querySelectorAll('.supply-warning-icon text').forEach(text => {
-    text.setAttribute('y', String(3.5 / state.zoom));
-    text.setAttribute('font-size', String(11 / state.zoom));
-  });
-  terrainLayerCanvas.style.transformOrigin = '0 0';
   terrainLayerCanvas.style.transform = t;
-  referenceLayerHost.style.width = `${state.width}px`;
-  referenceLayerHost.style.height = `${state.height}px`;
-  referenceLayerHost.style.transform = t;
-  referenceLayerHost.style.setProperty('--reference-handle-size', `${10 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-pivot-size', `${12 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-rotate-offset', `${28 / state.zoom}px`);
-  referenceLayerHost.style.setProperty('--reference-border-width', `${1 / state.zoom}px`);
+  if (state.referenceLayers.length > 0) {
+    referenceLayerHost.style.width = `${state.width}px`;
+    referenceLayerHost.style.height = `${state.height}px`;
+    referenceLayerHost.style.transform = t;
+    referenceLayerHost.style.setProperty('--reference-handle-size', `${10 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-pivot-size', `${12 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-rotate-offset', `${28 / state.zoom}px`);
+    referenceLayerHost.style.setProperty('--reference-border-width', `${1 / state.zoom}px`);
+  }
   updateZoomLabel();
   scheduleProvinceBorderRender();
   scheduleSelectionOverlayRender();
@@ -1255,17 +1891,17 @@ function applyTransform() {
 }
 
 function screenToPixel(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
-  const x = (clientX - rect.left) / state.zoom;
-  const y = (clientY - rect.top) / state.zoom;
+  const rect = getCanvasAreaRect();
+  const x = (clientX - rect.left - state.panX) / state.zoom;
+  const y = (clientY - rect.top - state.panY) / state.zoom;
   return [Math.floor(x), Math.floor(y)];
 }
 
 function screenToMapPoint(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
+  const rect = getCanvasAreaRect();
   return [
-    (clientX - rect.left) / state.zoom,
-    (clientY - rect.top) / state.zoom,
+    (clientX - rect.left - state.panX) / state.zoom,
+    (clientY - rect.top - state.panY) / state.zoom,
   ];
 }
 
@@ -1277,16 +1913,50 @@ function getPixel(x, y) {
 }
 
 function setPixelRaw(x, y, r, g, b) {
-  const i = (y * state.width + x) * 4;
+  const pixelIndex = y * state.width + x;
+  const i = pixelIndex * 4;
   const buf = state.pixelBuf;
   buf[i] = r;
   buf[i + 1] = g;
   buf[i + 2] = b;
   buf[i + 3] = 255;
+  markDirtyPixel(dirtyRects.province, x, y);
+  state.provincePixelsRevision++;
+  if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
+    const packed = (r << 16) | (g << 8) | b;
+    let pid;
+    if (packed === 0) {
+      pid = 0;
+    } else if (packed === lastSetRgbPacked && lastSetRgbMapSize === state.rgbToProvinceId.size) {
+      pid = lastSetRgbPid;
+    } else {
+      pid = state.rgbToProvinceId.get(`${r},${g},${b}`) || 0;
+      lastSetRgbPacked = packed;
+      lastSetRgbPid = pid;
+      lastSetRgbMapSize = state.rgbToProvinceId.size;
+    }
+    if (pid <= 65535 || state.pixelProvinceIds instanceof Uint32Array) {
+      state.pixelProvinceIds[pixelIndex] = pid;
+      if (pid > state.maxProvinceId) state.maxProvinceId = pid;
+    } else {
+      invalidatePixelProvinceIdBuffer();
+    }
+  }
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.stateBordersDirty = true;
   state.stateBorderImageData = null;
+  if (!state.stateBorderFullDirty) {
+    const sb = state.stateBorderDirtyBounds;
+    if (!sb) {
+      state.stateBorderDirtyBounds = { minX: x, minY: y, maxX: x, maxY: y };
+    } else {
+      if (x < sb.minX) sb.minX = x;
+      if (y < sb.minY) sb.minY = y;
+      if (x > sb.maxX) sb.maxX = x;
+      if (y > sb.maxY) sb.maxY = y;
+    }
+  }
 }
 
 function getTerrainIndex(x, y) {
@@ -1302,6 +1972,7 @@ function setTerrainPixelRaw(x, y, terrainIndex) {
   state.terrainPixelBuf[offset + 2] = entry.rgb[2];
   state.terrainPixelBuf[offset + 3] = 255;
   state.terrainIndexBuf[y * state.width + x] = terrainIndex;
+  markDirtyPixel(dirtyRects.terrain, x, y);
 }
 
 function getHeightmapValue(x, y) {
@@ -1326,6 +1997,13 @@ function heightmapHueRgb(value) {
 const HEIGHTMAP_HUE_LUT = Array.from(
   { length: 256 }, (_, value) => heightmapHueRgb(value),
 );
+const HEIGHTMAP_HUE_LUT32 = new Uint32Array(256);
+const HEIGHTMAP_GRAY_LUT32 = new Uint32Array(256);
+for (let v = 0; v < 256; v++) {
+  const hc = HEIGHTMAP_HUE_LUT[v];
+  HEIGHTMAP_HUE_LUT32[v] = packRgba32(hc[0], hc[1], hc[2], 255);
+  HEIGHTMAP_GRAY_LUT32[v] = packRgba32(v, v, v, 255);
+}
 
 function setHeightmapDisplayPixel(offset, value) {
   if (state.heightmapHueDisplay) {
@@ -1344,10 +2022,27 @@ function setHeightmapDisplayPixel(offset, value) {
 function refreshHeightmapDisplay() {
   if (!state.heightmapImageData || !state.heightmapPixelBuf ||
       !state.heightmapValueBuf) return;
-  for (let index = 0; index < state.heightmapValueBuf.length; index++) {
-    setHeightmapDisplayPixel(index * 4, state.heightmapValueBuf[index]);
+  const vals = state.heightmapValueBuf;
+  const dst = state.heightmapPixelBuf;
+  const total = vals.length;
+  const lut32 = state.heightmapHueDisplay
+    ? HEIGHTMAP_HUE_LUT32
+    : HEIGHTMAP_GRAY_LUT32;
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let index = 0; index < total; index++) {
+      dst32[index] = lut32[vals[index]];
+    }
+  } else {
+    for (let index = 0; index < total; index++) {
+      setHeightmapDisplayPixel(index * 4, vals[index]);
+    }
   }
-  heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  resetDirtyRect(dirtyRects.heightmap);
+  if (heightmapLayerCanvas.width === state.width &&
+      heightmapLayerCanvas.height === state.height) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  }
 }
 
 function setHeightmapPixelRaw(x, y, value) {
@@ -1355,7 +2050,10 @@ function setHeightmapPixelRaw(x, y, value) {
   const index = y * state.width + x;
   const offset = index * 4;
   state.heightmapValueBuf[index] = value;
-  setHeightmapDisplayPixel(offset, value);
+  if (state.heightmapPixelBuf) {
+    setHeightmapDisplayPixel(offset, value);
+    markDirtyPixel(dirtyRects.heightmap, x, y);
+  }
 }
 
 function getRiverIndex(x, y) {
@@ -1363,17 +2061,26 @@ function getRiverIndex(x, y) {
 }
 
 function riverBackgroundIndex(x, y) {
-  const [r, g, b] = getPixel(x, y);
-  const key = rgbKey(r, g, b);
-  return state.seaRgbSet.has(key) || state.lakeRgbSet.has(key) ? 254 : 255;
+  ensureWaterRgbBitsets();
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  const packed = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2];
+  const byteIdx = packed >>> 3;
+  const bitMask = 1 << (packed & 7);
+  return ((seaRgbBits[byteIdx] | lakeRgbBits[byteIdx]) & bitMask) ? 254 : 255;
 }
 
 function protectedProvinceKindAt(x, y) {
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return null;
-  const [r, g, b] = getPixel(x, y);
-  const key = rgbKey(r, g, b);
-  if (state.protectLakes && state.lakeRgbSet.has(key)) return 'lake';
-  if (state.protectSea && state.seaRgbSet.has(key)) return 'sea';
+  if (!state.protectLakes && !state.protectSea) return null;
+  ensureWaterRgbBitsets();
+  const off = (y * state.width + x) * 4;
+  const buf = state.pixelBuf;
+  const packed = (buf[off] << 16) | (buf[off + 1] << 8) | buf[off + 2];
+  const byteIdx = packed >>> 3;
+  const bitMask = 1 << (packed & 7);
+  if (state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) return 'lake';
+  if (state.protectSea && (seaRgbBits[byteIdx] & bitMask)) return 'sea';
   return null;
 }
 
@@ -1382,33 +2089,43 @@ function setRiverPixelRaw(x, y, index) {
   const offset = bufferIndex * 4;
   state.riversIndexBuf[bufferIndex] = index;
   setRiverDisplayPixel(offset, index);
+  markDirtyPixel(dirtyRects.rivers, x, y);
 }
 
 function paintPixel(x, y) {
-  if (x < 0 || y < 0 || x >= state.width || y >= state.height) return;
+  const w = state.width;
+  if (x < 0 || y < 0 || x >= w || y >= state.height) return;
 
-  const cur = getPixel(x, y);
+  const off = (y * w + x) * 4;
+  const buf = state.pixelBuf;
+  const r0 = buf[off];
+  const g0 = buf[off + 1];
+  const b0 = buf[off + 2];
 
   // 스트로크 잠금: 시작 시점 색과 같은 픽셀만 허용 (실수로 다른 프로빈스 침범 방지)
   const lock = state.strokeLockRgb;
   if (lock !== null) {
-    if (cur[0] !== lock[0] || cur[1] !== lock[1] || cur[2] !== lock[2]) return;
+    if (r0 !== lock[0] || g0 !== lock[1] || b0 !== lock[2]) return;
   }
 
-  // 보호 토글 검사
-  const key = rgbKey(cur[0], cur[1], cur[2]);
-  if (state.protectLakes && state.lakeRgbSet.has(key)) return;
-  if (state.protectSea && state.seaRgbSet.has(key)) return;
-
   const [r, g, b] = state.currentRgb;
-  if (cur[0] === r && cur[1] === g && cur[2] === b) return; // 변화 없음
+  if (r0 === r && g0 === g && b0 === b) return; // 변화 없음
 
-  // 스트로크 변경분 기록 (Undo용에는 첫 변경만 기록)
-  state.strokeChanges.push([x, y, cur[0], cur[1], cur[2]]);
+  // 보호 토글 검사 (24-bit RGB 비트셋: 문자열/배열 할당 0)
+  if (state.protectLakes || state.protectSea) {
+    ensureWaterRgbBitsets();
+    const packed = (r0 << 16) | (g0 << 8) | b0;
+    const byteIdx = packed >>> 3;
+    const bitMask = 1 << (packed & 7);
+    if (state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) return;
+    if (state.protectSea && (seaRgbBits[byteIdx] & bitMask)) return;
+  }
+
+  // 스트로크 변경분 기록
+  state.strokeChanges.push([x, y, r0, g0, b0]);
   state.strokePixels.push([x, y]);
 
   setPixelRaw(x, y, r, g, b);
-  state.stateImageDirty = true;  // 스테이트 맵 캐시 무효화
 }
 
 function paintTerrainPixel(x, y) {
@@ -1464,34 +2181,54 @@ function heightmapBrushSettings() {
   };
 }
 
-function paintHeightmapBrush(centerX, centerY) {
+function paintHeightmapBrush(centerX, centerY, settings = heightmapBrushSettings()) {
   if (!state.heightmapEditable || !state.heightmapValueBuf) return;
-  const { radius, strength, target } = heightmapBrushSettings();
+  const { radius, strength, target } = settings;
+  const radiusSq = radius * radius;
+  const invRadius = 1 / Math.max(radius, 0.5);
+  const w = state.width;
   const minX = Math.max(0, Math.floor(centerX - radius));
-  const maxX = Math.min(state.width - 1, Math.ceil(centerX + radius));
+  const maxX = Math.min(w - 1, Math.ceil(centerX + radius));
   const minY = Math.max(0, Math.floor(centerY - radius));
   const maxY = Math.min(state.height - 1, Math.ceil(centerY + radius));
+  const checkWater = state.protectLakes || state.protectSea;
+  if (checkWater) ensureWaterRgbBitsets();
+  const pBuf = state.pixelBuf;
+  const valBuf = state.heightmapValueBuf;
+  const targetSign = Math.sign(target);
+
   for (let y = minY; y <= maxY; y++) {
+    const dy = y + 0.5 - centerY;
+    const dySq = dy * dy;
+    const rowBase = y * w;
     for (let x = minX; x <= maxX; x++) {
       const dx = x + 0.5 - centerX;
-      const dy = y + 0.5 - centerY;
-      const distance = Math.hypot(dx, dy);
-      if (distance > radius) continue;
-      // Protection is based on the live provinces.bmp pixel, never on the
-      // greyscale height value. A large soft brush may cross a coastline, so
-      // every affected pixel must be checked independently.
-      if (protectedProvinceKindAt(x, y)) continue;
-      const falloff = Math.max(0, 1 - distance / Math.max(radius, 0.5));
-      const current = getHeightmapValue(x, y);
+      const distSq = dx * dx + dySq;
+      if (distSq > radiusSq) continue;
+      const key = rowBase + x;
+      if (checkWater) {
+        const pOff = key * 4;
+        const packed = (pBuf[pOff] << 16) | (pBuf[pOff + 1] << 8) | pBuf[pOff + 2];
+        const byteIdx = packed >>> 3;
+        const bitMask = 1 << (packed & 7);
+        if ((state.protectLakes && (lakeRgbBits[byteIdx] & bitMask)) ||
+            (state.protectSea && (seaRgbBits[byteIdx] & bitMask))) {
+          continue;
+        }
+      }
+      const distance = Math.sqrt(distSq);
+      const falloff = Math.max(0, 1 - distance * invRadius);
+      const current = valBuf[key];
       let next = Math.round(current + (target - current) * strength * falloff);
       if (next === current && current !== target && falloff > 0.35) {
-        next = current + Math.sign(target - current);
+        next = current + (target > current ? 1 : (target < current ? -1 : targetSign));
       }
-      next = Math.max(0, Math.min(255, next));
+      if (next < 0) next = 0;
+      else if (next > 255) next = 255;
       if (next === current) continue;
-      const key = y * state.width + x;
-      if (!state.heightmapStrokeOriginals.has(key)) {
-        state.heightmapStrokeOriginals.set(key, current);
+      if (strokeOrigValues && strokeOrigValues[key] < 0) {
+        strokeOrigValues[key] = current;
+        strokeOrigIndices.push(key);
       }
       setHeightmapPixelRaw(x, y, next);
     }
@@ -1499,12 +2236,12 @@ function paintHeightmapBrush(centerX, centerY) {
 }
 
 function paintHeightmapLine(x0, y0, x1, y1) {
-  const radius = heightmapBrushSettings().radius;
+  const settings = heightmapBrushSettings();
   const distance = Math.hypot(x1 - x0, y1 - y0);
-  const steps = Math.max(1, Math.ceil(distance / Math.max(1, radius * 0.3)));
+  const steps = Math.max(1, Math.ceil(distance / Math.max(1, settings.radius * 0.3)));
   for (let step = 1; step <= steps; step++) {
     const t = step / steps;
-    paintHeightmapBrush(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+    paintHeightmapBrush(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, settings);
   }
 }
 
@@ -1515,11 +2252,12 @@ function paintRiverPixel(x, y, requestedIndex = state.currentRiverIndex) {
     ? riverBackgroundIndex(x, y)
     : Number(requestedIndex);
   if (!(Number.isInteger(next) && ((next >= 0 && next <= 11) || next === 254 || next === 255))) return;
-  const current = getRiverIndex(x, y);
-  if (current === next) return;
   const key = y * state.width + x;
-  if (!state.heightmapStrokeOriginals.has(key)) {
-    state.heightmapStrokeOriginals.set(key, current);
+  const current = state.riversIndexBuf[key];
+  if (current === next) return;
+  if (strokeOrigValues && strokeOrigValues[key] < 0) {
+    strokeOrigValues[key] = current;
+    strokeOrigIndices.push(key);
   }
   setRiverPixelRaw(x, y, next);
 }
@@ -1549,10 +2287,55 @@ function paintRiverOrthogonalLine(x0, y0, x1, y1) {
   }
 }
 
+function activeCountryFillRevision() {
+  const checked = Boolean($('#layer-country-colors-toggle')?.checked);
+  return checked && countryOverlay.fillRevision === countryOverlay.revision
+    ? countryOverlay.fillRevision
+    : -1;
+}
+
+function recordProvinceCanvasState() {
+  state.mapCanvasBase.kind = 'province';
+  state.mapCanvasBase.revision = state.provincePixelsRevision;
+  state.mapCanvasBase.countryFillRev = activeCountryFillRevision();
+  if (buildingEditor?.view?.models?.terrain) {
+    buildingEditor.view.models.terrain.dirty = true;
+  }
+}
+
 function flushCanvas() {
-  // 변경된 영역만 다시 그릴 수도 있지만, 5632×2048은 transform과 함께 전체
-  // putImageData도 빠른 편이라(약 30ms) 일단 단순화한다.
-  countryOverlay.drawProvinceBase(ctx, state.imageData);
+  if (!state.imageData) return;
+  resetDirtyRect(dirtyRects.province);
+  countryOverlay.drawProvinceBase(ctx, state.imageData, null);
+  recordProvinceCanvasState();
+}
+
+function flushCanvasDirty() {
+  if (!state.imageData) return;
+  if (state.mapCanvasBase.kind !== 'province' ||
+      state.mapCanvasBase.countryFillRev !== activeCountryFillRevision()) {
+    flushCanvas();
+    return;
+  }
+  const rect = consumeDirtyRect(dirtyRects.province, state.width, state.height);
+  if (!rect) return;
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    countryOverlay.drawProvinceBase(ctx, state.imageData, null);
+  } else {
+    countryOverlay.drawProvinceBase(ctx, state.imageData, rect);
+  }
+  recordProvinceCanvasState();
+}
+
+function ensureProvinceBaseOnCanvas() {
+  if (!state.imageData) return;
+  if (state.mapCanvasBase.kind === 'province' &&
+      state.mapCanvasBase.revision === state.provincePixelsRevision &&
+      dirtyRects.province.maxX < dirtyRects.province.minX &&
+      state.mapCanvasBase.countryFillRev === activeCountryFillRevision()) {
+    return;
+  }
+  flushCanvas();
 }
 
 function refreshMapBase() {
@@ -1560,32 +2343,98 @@ function refreshMapBase() {
   if (state.mode === 'state') {
     ensureStateImageData();
     ctx.putImageData(state.stateImageData, 0, 0);
+    state.mapCanvasBase.kind = 'state';
   } else if (state.mode === 'region') {
     ensureRegionImageData();
     ctx.putImageData(state.regionImageData, 0, 0);
+    state.mapCanvasBase.kind = 'region';
   } else {
     flushCanvas();
   }
 }
 
 function flushTerrainCanvas() {
-  if (state.terrainImageData) {
+  resetDirtyRect(dirtyRects.terrain);
+  if (state.terrainImageData &&
+      terrainLayerCanvas.width === state.width &&
+      terrainLayerCanvas.height === state.height) {
     terrainLayerCtx.putImageData(state.terrainImageData, 0, 0);
   }
 }
 
+function flushTerrainCanvasDirty() {
+  const rect = consumeDirtyRect(dirtyRects.terrain, state.width, state.height);
+  if (!rect || !state.terrainImageData ||
+      terrainLayerCanvas.width !== state.width ||
+      terrainLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    terrainLayerCtx.putImageData(state.terrainImageData, 0, 0);
+  } else {
+    terrainLayerCtx.putImageData(
+      state.terrainImageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
+  }
+}
+
 function flushHeightmapCanvas() {
-  if (state.heightmapImageData) {
+  resetDirtyRect(dirtyRects.heightmap);
+  if (state.heightmapImageData &&
+      heightmapLayerCanvas.width === state.width &&
+      heightmapLayerCanvas.height === state.height) {
     heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
   }
 }
 
+function flushHeightmapCanvasDirty() {
+  const rect = consumeDirtyRect(dirtyRects.heightmap, state.width, state.height);
+  if (!rect || !state.heightmapImageData ||
+      heightmapLayerCanvas.width !== state.width ||
+      heightmapLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  } else {
+    heightmapLayerCtx.putImageData(
+      state.heightmapImageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
+  }
+}
+
 function flushRiversCanvas() {
+  resetDirtyRect(dirtyRects.rivers);
   const full = state.mode === 'rivers';
-  const imageData = full ? state.riversFullImageData : state.riversImageData;
-  if (imageData) {
+  const imageData = full ? ensureRiversFullImageData() : state.riversImageData;
+  if (imageData &&
+      riversLayerCanvas.width === state.width &&
+      riversLayerCanvas.height === state.height) {
     riversLayerCtx.putImageData(imageData, 0, 0);
     state.riversDisplayMode = full ? 'full' : 'overlay';
+  }
+}
+
+function flushRiversCanvasDirty() {
+  const full = state.mode === 'rivers';
+  const expectedMode = full ? 'full' : 'overlay';
+  if (state.riversDisplayMode !== expectedMode) {
+    flushRiversCanvas();
+    return;
+  }
+  const rect = consumeDirtyRect(dirtyRects.rivers, state.width, state.height);
+  const imageData = full ? ensureRiversFullImageData() : state.riversImageData;
+  if (!rect || !imageData ||
+      riversLayerCanvas.width !== state.width ||
+      riversLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    riversLayerCtx.putImageData(imageData, 0, 0);
+  } else {
+    riversLayerCtx.putImageData(
+      imageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
   }
 }
 
@@ -1694,21 +2543,17 @@ function initProvinceBorderRenderer() {
     uniform float u_state_line_width;
     uniform bool u_show_province;
     uniform bool u_show_state;
+    uniform vec3 u_province_color;
+    uniform vec3 u_state_color;
     out vec4 out_color;
 
-    bool differs(ivec2 a, ivec2 b) {
-      return any(notEqual(
-        texelFetch(u_provinces, a, 0).rgb,
-        texelFetch(u_provinces, b, 0).rgb
-      ));
-    }
-
-    bool differsState(ivec2 a, ivec2 b) {
-      vec3 first = texelFetch(u_states, a, 0).rgb;
-      vec3 second = texelFetch(u_states, b, 0).rgb;
-      bool either_assigned = any(greaterThan(first, vec3(0.0))) ||
-                             any(greaterThan(second, vec3(0.0)));
-      return either_assigned && any(notEqual(first, second));
+    bool differsFromCenter(vec3 center, ivec2 neighbor, bool state_layer, bool center_assigned) {
+      if (state_layer) {
+        vec3 second = texelFetch(u_states, neighbor, 0).rgb;
+        bool either_assigned = center_assigned || any(greaterThan(second, vec3(0.0)));
+        return either_assigned && any(notEqual(center, second));
+      }
+      return any(notEqual(center, texelFetch(u_provinces, neighbor, 0).rgb));
     }
 
     float layerAlpha(
@@ -1718,47 +2563,59 @@ function initProvinceBorderRenderer() {
       float line_width,
       bool state_layer
     ) {
-      vec2 uv = (map_point + vec2(0.5)) / vec2(u_map_size);
-      float mask_coverage = state_layer
-        ? textureLod(u_state_border_mask, uv, lod).r
-        : textureLod(u_border_mask, uv, lod).r;
-      float mip_alpha = clamp(
-        mask_coverage * line_width / max(u_zoom, 0.02),
-        0.0,
-        1.0
-      );
-      float alpha = mip_alpha;
-      if (physical_zoom > 0.75) {
-        ivec2 cell = ivec2(floor(map_point));
-        vec2 inside = fract(map_point);
-        float distance_px = 1.0e20;
-        if (cell.x > 0 && (state_layer
-            ? differsState(cell, cell + ivec2(-1, 0))
-            : differs(cell, cell + ivec2(-1, 0)))) {
-          distance_px = min(distance_px, inside.x * u_zoom);
-        }
-        if (cell.x + 1 < u_map_size.x && (state_layer
-            ? differsState(cell, cell + ivec2(1, 0))
-            : differs(cell, cell + ivec2(1, 0)))) {
-          distance_px = min(distance_px, (1.0 - inside.x) * u_zoom);
-        }
-        if (cell.y > 0 && (state_layer
-            ? differsState(cell, cell + ivec2(0, -1))
-            : differs(cell, cell + ivec2(0, -1)))) {
-          distance_px = min(distance_px, inside.y * u_zoom);
-        }
-        if (cell.y + 1 < u_map_size.y && (state_layer
-            ? differsState(cell, cell + ivec2(0, 1))
-            : differs(cell, cell + ivec2(0, 1)))) {
-          distance_px = min(distance_px, (1.0 - inside.y) * u_zoom);
-        }
-        float feather = max(0.5 / u_device_scale, 0.12);
-        float half_width = line_width * 0.5;
-        float exact_alpha = clamp(
-          (half_width + feather - distance_px) / (2.0 * feather),
+      float mip_alpha = 0.0;
+      if (physical_zoom < 1.25) {
+        vec2 uv = (map_point + vec2(0.5)) / vec2(u_map_size);
+        float mask_coverage = state_layer
+          ? textureLod(u_state_border_mask, uv, lod).r
+          : textureLod(u_border_mask, uv, lod).r;
+        mip_alpha = clamp(
+          mask_coverage * line_width / max(u_zoom, 0.02),
           0.0,
           1.0
         );
+      }
+      float alpha = mip_alpha;
+      if (physical_zoom > 0.75) {
+        float feather = max(0.5 / u_device_scale, 0.12);
+        float half_width = line_width * 0.5;
+        float limit_px = half_width + feather;
+        vec2 inside = fract(map_point);
+        float left_px = inside.x * u_zoom;
+        float right_px = (1.0 - inside.x) * u_zoom;
+        float top_px = inside.y * u_zoom;
+        float bottom_px = (1.0 - inside.y) * u_zoom;
+        float exact_alpha = 0.0;
+        if (left_px < limit_px || right_px < limit_px ||
+            top_px < limit_px || bottom_px < limit_px) {
+          ivec2 cell = ivec2(floor(map_point));
+          vec3 center = state_layer
+            ? texelFetch(u_states, cell, 0).rgb
+            : texelFetch(u_provinces, cell, 0).rgb;
+          bool center_assigned = state_layer && any(greaterThan(center, vec3(0.0)));
+          float distance_px = 1.0e20;
+          if (left_px < limit_px && cell.x > 0 &&
+              differsFromCenter(center, cell + ivec2(-1, 0), state_layer, center_assigned)) {
+            distance_px = left_px;
+          }
+          if (right_px < limit_px && right_px < distance_px && cell.x + 1 < u_map_size.x &&
+              differsFromCenter(center, cell + ivec2(1, 0), state_layer, center_assigned)) {
+            distance_px = right_px;
+          }
+          if (top_px < limit_px && top_px < distance_px && cell.y > 0 &&
+              differsFromCenter(center, cell + ivec2(0, -1), state_layer, center_assigned)) {
+            distance_px = top_px;
+          }
+          if (bottom_px < limit_px && bottom_px < distance_px && cell.y + 1 < u_map_size.y &&
+              differsFromCenter(center, cell + ivec2(0, 1), state_layer, center_assigned)) {
+            distance_px = bottom_px;
+          }
+          exact_alpha = clamp(
+            (limit_px - distance_px) / (2.0 * feather),
+            0.0,
+            1.0
+          );
+        }
         alpha = mix(
           mip_alpha,
           exact_alpha,
@@ -1788,21 +2645,44 @@ function initProvinceBorderRenderer() {
       float state_alpha = u_show_state
         ? layerAlpha(map_point, physical_zoom, lod, u_state_line_width, true)
         : 0.0;
-      float alpha = max(province_alpha, state_alpha);
-      if (alpha <= 0.001) discard;
-      vec3 pink = vec3(1.0, 0.31, 0.64);
-      float pink_mix = state_alpha > 0.001 ? 1.0 : 0.0;
-      vec3 color = mix(vec3(1.0), pink, pink_mix);
-      out_color = vec4(color * alpha, alpha);
+      vec4 prov = vec4(u_province_color * province_alpha, province_alpha);
+      vec4 st = vec4(u_state_color * state_alpha, state_alpha);
+      vec4 combined = st + prov * (1.0 - st.a);
+      if (combined.a <= 0.001) discard;
+      out_color = combined;
     }
   `;
 
   try {
+    const maskProgram = createBorderProgram(gl, fullscreenVertex, maskFragment);
+    const screenProgram = createBorderProgram(gl, fullscreenVertex, screenFragment);
     provinceBorderRenderer = {
       available: true,
       gl,
-      maskProgram: createBorderProgram(gl, fullscreenVertex, maskFragment),
-      screenProgram: createBorderProgram(gl, fullscreenVertex, screenFragment),
+      maskProgram,
+      screenProgram,
+      maskUniforms: {
+        provinces: gl.getUniformLocation(maskProgram, 'u_provinces'),
+        stateLayer: gl.getUniformLocation(maskProgram, 'u_state_layer'),
+        mapSize: gl.getUniformLocation(maskProgram, 'u_map_size'),
+      },
+      screenUniforms: {
+        provinces: gl.getUniformLocation(screenProgram, 'u_provinces'),
+        borderMask: gl.getUniformLocation(screenProgram, 'u_border_mask'),
+        states: gl.getUniformLocation(screenProgram, 'u_states'),
+        stateBorderMask: gl.getUniformLocation(screenProgram, 'u_state_border_mask'),
+        mapSize: gl.getUniformLocation(screenProgram, 'u_map_size'),
+        pan: gl.getUniformLocation(screenProgram, 'u_pan'),
+        zoom: gl.getUniformLocation(screenProgram, 'u_zoom'),
+        deviceScale: gl.getUniformLocation(screenProgram, 'u_device_scale'),
+        framebufferHeight: gl.getUniformLocation(screenProgram, 'u_framebuffer_height'),
+        lineWidth: gl.getUniformLocation(screenProgram, 'u_line_width'),
+        stateLineWidth: gl.getUniformLocation(screenProgram, 'u_state_line_width'),
+        showProvince: gl.getUniformLocation(screenProgram, 'u_show_province'),
+        showState: gl.getUniformLocation(screenProgram, 'u_show_state'),
+        provinceColor: gl.getUniformLocation(screenProgram, 'u_province_color'),
+        stateColor: gl.getUniformLocation(screenProgram, 'u_state_color'),
+      },
       provinceTexture: gl.createTexture(),
       maskTexture: gl.createTexture(),
       maskFramebuffer: gl.createFramebuffer(),
@@ -1814,6 +2694,8 @@ function initProvinceBorderRenderer() {
       height: 0,
       textureReady: false,
       stateTextureReady: false,
+      maskMipmapDirty: false,
+      stateMaskMipmapDirty: false,
     };
   } catch (error) {
     console.error('province border WebGL initialization failed', error);
@@ -1827,6 +2709,8 @@ function ensureProvinceBorderTextures(renderer) {
   if (renderer.width === state.width && renderer.height === state.height) return;
   renderer.width = state.width;
   renderer.height = state.height;
+  renderer.stateWidth = 0;
+  renderer.stateHeight = 0;
   renderer.textureReady = false;
   renderer.stateTextureReady = false;
 
@@ -1858,6 +2742,37 @@ function ensureProvinceBorderTextures(renderer) {
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
     throw new Error('프로빈스 경계 마스크 framebuffer를 만들 수 없습니다.');
   }
+
+  // 스테이트 경계 텍스처는 토글 활성화 전까지 1x1 플레이스홀더로 유지 (~59MB GPU VRAM 절감)
+  gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(
+    gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0,
+    gl.RGBA, gl.UNSIGNED_BYTE, null,
+  );
+
+  gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(
+    gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0,
+    gl.RED, gl.UNSIGNED_BYTE, null,
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function ensureStateBorderTextures(renderer) {
+  ensureProvinceBorderTextures(renderer);
+  if (renderer.stateWidth === state.width && renderer.stateHeight === state.height) return;
+  const { gl } = renderer;
+  renderer.stateWidth = state.width;
+  renderer.stateHeight = state.height;
+  renderer.stateTextureReady = false;
 
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1935,19 +2850,79 @@ function uploadProvinceBorderPixels(renderer, bounds) {
   return area;
 }
 
-function uploadStateBorderPixels(renderer) {
+let stateBorderColor32Cache = null;
+let stateBorderColor32MaxPid = -1;
+function invalidateStateBorderColorCache() {
+  stateBorderColor32Cache = null;
+  stateBorderColor32MaxPid = -1;
+}
+function getStateBorderColors32(maxPid) {
+  if (stateBorderColor32Cache && stateBorderColor32MaxPid >= maxPid) {
+    return stateBorderColor32Cache;
+  }
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+  const colors = new Uint32Array(maxPid + 1);
+  colors.fill(pack32(0, 0, 0));
+  for (const [pid, areaId] of state.assignments) {
+    if (pid <= 0 || pid > maxPid || areaId === undefined || areaId === null) continue;
+    const area = state.stateById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    colors[pid] = pack32(base[0], base[1], base[2]);
+  }
+  stateBorderColor32Cache = colors;
+  stateBorderColor32MaxPid = maxPid;
+  return colors;
+}
+
+function uploadStateBorderPixels(renderer, bounds = null) {
   const { gl } = renderer;
-  ensureProvinceBorderTextures(renderer);
-  state.stateBorderImageData = buildAreaImageData(
-    state.assignments, state.stateById, null,
-  );
+  ensureStateBorderTextures(renderer);
+  const area = renderer.stateTextureReady
+    ? normalizedProvinceBorderBounds(bounds)
+    : null;
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  if (area) {
+    const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+    const color32ByPid = getStateBorderColors32(maxPid);
+    const pixels = new Uint8Array(area.width * area.height * 4);
+    const pixels32 = new Uint32Array(pixels.buffer);
+    const mapWidth = state.width;
+    let dstIdx = 0;
+    for (let row = 0; row < area.height; row++) {
+      let srcIdx = (area.y0 + row) * mapWidth + area.x0;
+      for (let col = 0; col < area.width; col++) {
+        pixels32[dstIdx++] = color32ByPid[pids[srcIdx++]];
+      }
+    }
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, area.x0, area.y0, area.width, area.height,
+      gl.RGBA, gl.UNSIGNED_BYTE, pixels,
+    );
+    return area;
+  }
+
+  const canReuseStateImage = (
+    !state.stateImageDirty &&
+    state.stateImageData &&
+    state.selectedStateId === null &&
+    state.stateImageData.width === state.width &&
+    state.stateImageData.height === state.height
+  );
+  const borderImg = canReuseStateImage
+    ? state.stateImageData
+    : buildAreaImageData(state.assignments, state.stateById, null);
   gl.texSubImage2D(
     gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
-    gl.RGBA, gl.UNSIGNED_BYTE, state.stateBorderImageData.data,
+    gl.RGBA, gl.UNSIGNED_BYTE, borderImg.data,
   );
+  state.stateBorderImageData = null;
   renderer.stateTextureReady = true;
+  return null;
 }
 
 function rebuildProvinceBorderMask(
@@ -1958,7 +2933,7 @@ function rebuildProvinceBorderMask(
   maskFramebuffer = renderer.maskFramebuffer,
   stateLayer = false,
 ) {
-  const { gl } = renderer;
+  const { gl, maskUniforms } = renderer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, maskFramebuffer);
   gl.viewport(0, 0, state.width, state.height);
   gl.disable(gl.BLEND);
@@ -1972,27 +2947,43 @@ function rebuildProvinceBorderMask(
   gl.bindVertexArray(renderer.vertexArray);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.maskProgram, 'u_provinces'), 0);
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.maskProgram, 'u_state_layer'),
-    stateLayer ? 1 : 0,
-  );
-  gl.uniform2i(
-    gl.getUniformLocation(renderer.maskProgram, 'u_map_size'),
-    state.width,
-    state.height,
-  );
+  gl.uniform1i(maskUniforms.provinces, 0);
+  gl.uniform1i(maskUniforms.stateLayer, stateLayer ? 1 : 0);
+  gl.uniform2i(maskUniforms.mapSize, state.width, state.height);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.disable(gl.SCISSOR_TEST);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-  gl.bindTexture(gl.TEXTURE_2D, maskTexture);
-  gl.generateMipmap(gl.TEXTURE_2D);
+  const physicalZoom = state.zoom * Math.max(1, window.devicePixelRatio || 1);
+  if (physicalZoom < 1.25) {
+    gl.bindTexture(gl.TEXTURE_2D, maskTexture);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    if (stateLayer) renderer.stateMaskMipmapDirty = false;
+    else renderer.maskMipmapDirty = false;
+  } else {
+    if (stateLayer) renderer.stateMaskMipmapDirty = true;
+    else renderer.maskMipmapDirty = true;
+  }
 }
 
 function renderProvinceBorders(renderer) {
-  const { gl } = renderer;
+  const { gl, screenUniforms } = renderer;
   const deviceScale = Math.max(1, window.devicePixelRatio || 1);
+  const physicalZoom = state.zoom * deviceScale;
+  const showProvince = $('#layer-province-border-toggle')?.checked ? 1 : 0;
+  const showState = $('#layer-state-border-toggle')?.checked ? 1 : 0;
+  if (physicalZoom < 1.25) {
+    if (showProvince && renderer.maskMipmapDirty) {
+      gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      renderer.maskMipmapDirty = false;
+    }
+    if (showState && renderer.stateMaskMipmapDirty) {
+      gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      renderer.stateMaskMipmapDirty = false;
+    }
+  }
   const cssWidth = Math.max(1, provinceBorderCanvas.clientWidth);
   const cssHeight = Math.max(1, provinceBorderCanvas.clientHeight);
   const bufferWidth = Math.max(1, Math.round(cssWidth * deviceScale));
@@ -2013,59 +3004,42 @@ function renderProvinceBorders(renderer) {
 
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, renderer.provinceTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_provinces'), 0);
+  gl.uniform1i(screenUniforms.provinces, 0);
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_border_mask'), 1);
+  gl.uniform1i(screenUniforms.borderMask, 1);
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateTexture);
-  gl.uniform1i(gl.getUniformLocation(renderer.screenProgram, 'u_states'), 2);
+  gl.uniform1i(screenUniforms.states, 2);
   gl.activeTexture(gl.TEXTURE3);
   gl.bindTexture(gl.TEXTURE_2D, renderer.stateMaskTexture);
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_state_border_mask'), 3,
-  );
-  gl.uniform2i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_map_size'),
-    state.width,
-    state.height,
-  );
-  gl.uniform2f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_pan'),
-    state.panX,
-    state.panY,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_zoom'),
-    state.zoom,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_device_scale'),
-    deviceScale,
-  );
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_framebuffer_height'),
-    bufferHeight,
-  );
+  gl.uniform1i(screenUniforms.stateBorderMask, 3);
+  gl.uniform2i(screenUniforms.mapSize, state.width, state.height);
+  gl.uniform2f(screenUniforms.pan, state.panX, state.panY);
+  gl.uniform1f(screenUniforms.zoom, state.zoom);
+  gl.uniform1f(screenUniforms.deviceScale, deviceScale);
+  gl.uniform1f(screenUniforms.framebufferHeight, bufferHeight);
   const widthInput = $('#layer-province-border-width');
   const lineWidth = Math.max(0.1, Number(widthInput?.value) || 0.65);
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_line_width'),
-    lineWidth,
-  );
+  gl.uniform1f(screenUniforms.lineWidth, lineWidth);
   const stateWidthInput = $('#layer-state-border-width');
-  const stateLineWidth = Math.max(0.1, Number(stateWidthInput?.value) || 1.1);
-  gl.uniform1f(
-    gl.getUniformLocation(renderer.screenProgram, 'u_state_line_width'),
-    stateLineWidth,
+  const stateLineWidth = Math.max(0.1, Number(stateWidthInput?.value) || 2.5);
+  gl.uniform1f(screenUniforms.stateLineWidth, stateLineWidth);
+  gl.uniform1i(screenUniforms.showProvince, showProvince);
+  gl.uniform1i(screenUniforms.showState, showState);
+  const provColor = state.provinceBorderRgb || [255, 255, 255];
+  gl.uniform3f(
+    screenUniforms.provinceColor,
+    provColor[0] / 255,
+    provColor[1] / 255,
+    provColor[2] / 255,
   );
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_show_province'),
-    $('#layer-province-border-toggle')?.checked ? 1 : 0,
-  );
-  gl.uniform1i(
-    gl.getUniformLocation(renderer.screenProgram, 'u_show_state'),
-    $('#layer-state-border-toggle')?.checked ? 1 : 0,
+  const stColor = state.stateBorderRgb || [255, 255, 255];
+  gl.uniform3f(
+    screenUniforms.stateColor,
+    stColor[0] / 255,
+    stColor[1] / 255,
+    stColor[2] / 255,
   );
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
@@ -2184,6 +3158,9 @@ function ensureSelectionOverlayTexture(renderer) {
   renderer.width = state.width;
   renderer.height = state.height;
   renderer.maskReady = false;
+  renderer.maskBuffer = new Uint8Array(state.width * state.height);
+  renderer.prevSelectedPixels = new Uint32Array(0);
+  renderer.prevMaskBounds = null;
   selectionOverlayMaskDirty = true;
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -2200,16 +3177,77 @@ function ensureSelectionOverlayTexture(renderer) {
 function uploadSelectionOverlayMask(renderer) {
   ensureSelectionOverlayTexture(renderer);
   if (!selectionOverlayMaskDirty && renderer.maskReady) return;
-  const mask = new Uint8Array(state.width * state.height);
-  for (const pixel of state.provinceMoveSelectedPixels) mask[pixel] = 255;
+  const total = state.width * state.height;
+  if (!renderer.maskBuffer || renderer.maskBuffer.length !== total) {
+    renderer.maskBuffer = new Uint8Array(total);
+    renderer.prevSelectedPixels = new Uint32Array(0);
+    renderer.prevMaskBounds = null;
+    renderer.maskReady = false;
+  }
+  const mask = renderer.maskBuffer;
+  const prevPixels = renderer.prevSelectedPixels;
+  for (let i = 0; i < prevPixels.length; i++) {
+    mask[prevPixels[i]] = 0;
+  }
+  const curPixels = state.provinceMoveSelectedPixels;
+  for (let i = 0; i < curPixels.length; i++) {
+    mask[curPixels[i]] = 255;
+  }
   const { gl } = renderer;
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(
-    gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
-    gl.RED, gl.UNSIGNED_BYTE, mask,
-  );
-  renderer.maskReady = true;
+
+  const curBounds = curPixels.length > 0 ? state.provinceMoveBounds : null;
+  let union = null;
+  if (renderer.maskReady) {
+    if (renderer.prevMaskBounds && curBounds) {
+      union = {
+        minX: Math.min(renderer.prevMaskBounds.minX, curBounds.minX),
+        minY: Math.min(renderer.prevMaskBounds.minY, curBounds.minY),
+        maxX: Math.max(renderer.prevMaskBounds.maxX, curBounds.maxX),
+        maxY: Math.max(renderer.prevMaskBounds.maxY, curBounds.maxY),
+      };
+    } else {
+      union = renderer.prevMaskBounds || curBounds;
+    }
+  }
+
+  if (!renderer.maskReady) {
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
+      gl.RED, gl.UNSIGNED_BYTE, mask,
+    );
+    renderer.maskReady = true;
+  } else if (union) {
+    const x0 = Math.max(0, union.minX);
+    const y0 = Math.max(0, union.minY);
+    const x1 = Math.min(state.width - 1, union.maxX);
+    const y1 = Math.min(state.height - 1, union.maxY);
+    const uw = x1 - x0 + 1;
+    const uh = y1 - y0 + 1;
+    if (uw * uh > total * 0.4) {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
+        gl.RED, gl.UNSIGNED_BYTE, mask,
+      );
+    } else if (uw > 0 && uh > 0) {
+      const sub = new Uint8Array(uw * uh);
+      const mapWidth = state.width;
+      for (let row = 0; row < uh; row++) {
+        const srcStart = (y0 + row) * mapWidth + x0;
+        sub.set(mask.subarray(srcStart, srcStart + uw), row * uw);
+      }
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, x0, y0, uw, uh,
+        gl.RED, gl.UNSIGNED_BYTE, sub,
+      );
+    }
+  }
+
+  renderer.prevSelectedPixels = curPixels;
+  renderer.prevMaskBounds = curBounds
+    ? { minX: curBounds.minX, minY: curBounds.minY, maxX: curBounds.maxX, maxY: curBounds.maxY }
+    : null;
   selectionOverlayMaskDirty = false;
 }
 
@@ -2364,16 +3402,16 @@ function markSelectionOverlayMaskDirty() {
   scheduleSelectionOverlayRender();
 }
 
-function addProvinceBorderDirtyBounds(points) {
+function computePointBounds(points) {
   if (!points || points.length === 0 || points.length > 500000) {
-    state.provinceBorderDirtyBounds = null;
-    return;
+    return null;
   }
   let minX = state.width;
   let minY = state.height;
   let maxX = -1;
   let maxY = -1;
-  for (const point of points) {
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i];
     const x = point[0];
     const y = point[1];
     if (x < minX) minX = x;
@@ -2381,16 +3419,24 @@ function addProvinceBorderDirtyBounds(points) {
     if (x > maxX) maxX = x;
     if (y > maxY) maxY = y;
   }
-  if (maxX < 0) return;
-  const current = state.provinceBorderDirtyBounds;
+  return maxX >= 0 ? { minX, minY, maxX, maxY } : null;
+}
+
+function mergeBoundsInto(current, bounds) {
+  if (!bounds) return null;
   if (!current) {
-    state.provinceBorderDirtyBounds = { minX, minY, maxX, maxY };
-  } else {
-    current.minX = Math.min(current.minX, minX);
-    current.minY = Math.min(current.minY, minY);
-    current.maxX = Math.max(current.maxX, maxX);
-    current.maxY = Math.max(current.maxY, maxY);
+    return {
+      minX: bounds.minX,
+      minY: bounds.minY,
+      maxX: bounds.maxX,
+      maxY: bounds.maxY,
+    };
   }
+  if (bounds.minX < current.minX) current.minX = bounds.minX;
+  if (bounds.minY < current.minY) current.minY = bounds.minY;
+  if (bounds.maxX > current.maxX) current.maxX = bounds.maxX;
+  if (bounds.maxY > current.maxY) current.maxY = bounds.maxY;
+  return current;
 }
 
 function scheduleProvinceBorderRender() {
@@ -2407,26 +3453,44 @@ function scheduleProvinceBorderRender() {
 }
 
 function markProvinceBordersDirty(points = null) {
-  impassableOverlay.invalidate();
+  const bounds = computePointBounds(points);
+  if (bounds) {
+    impassableOverlay.patchBounds(bounds);
+  } else {
+    impassableOverlay.invalidate();
+  }
   provinceSearch.clear();
   provinceIdOverlay.invalidate();
   countryOverlay.invalidate();
   const wasDirty = state.provinceBordersDirty;
   state.provinceBordersDirty = true;
-  if (!points || (wasDirty && state.provinceBorderDirtyBounds === null)) {
+  if (!bounds || (wasDirty && state.provinceBorderDirtyBounds === null)) {
     state.provinceBorderDirtyBounds = null;
   } else {
-    addProvinceBorderDirtyBounds(points);
+    state.provinceBorderDirtyBounds = mergeBoundsInto(
+      state.provinceBorderDirtyBounds, bounds,
+    );
   }
   state.stateBordersDirty = true;
   state.stateBorderImageData = null;
+  if (!bounds) {
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
+  } else if (!state.stateBorderFullDirty) {
+    state.stateBorderDirtyBounds = mergeBoundsInto(
+      state.stateBorderDirtyBounds, bounds,
+    );
+  }
   scheduleProvinceBorderRender();
 }
 
 function markStateBordersDirty() {
+  invalidateStateBorderColorCache();
   impassableOverlay.invalidate();
   countryOverlay.invalidate();
   state.stateBordersDirty = true;
+  state.stateBorderFullDirty = true;
+  state.stateBorderDirtyBounds = null;
   state.stateBorderImageData = null;
   scheduleProvinceBorderRender();
 }
@@ -2460,16 +3524,21 @@ function refreshProvinceBorders(force = false) {
       state.provinceBorderDirtyBounds = null;
     }
     if (stateEnabled && (state.stateBordersDirty || !renderer.stateTextureReady)) {
-      uploadStateBorderPixels(renderer);
+      const stateBounds = state.stateBorderFullDirty
+        ? null
+        : state.stateBorderDirtyBounds;
+      const stateArea = uploadStateBorderPixels(renderer, stateBounds);
       rebuildProvinceBorderMask(
         renderer,
-        null,
+        stateArea,
         renderer.stateTexture,
         renderer.stateMaskTexture,
         renderer.stateMaskFramebuffer,
         true,
       );
       state.stateBordersDirty = false;
+      state.stateBorderFullDirty = false;
+      state.stateBorderDirtyBounds = null;
     }
     if (force || renderer.textureReady || renderer.stateTextureReady) {
       renderProvinceBorders(renderer);
@@ -2855,8 +3924,7 @@ function renderProvinceMoveSelection() {
   clearProvinceMoveCanvases();
   state.provinceMoveDrag = null;
   applyProvinceMoveCanvasTransform();
-  const colors = selectedProvincePackedColors();
-  if (!state.loaded || colors.size === 0) {
+  if (!state.loaded || state.provinceMoveSelectedIds.size === 0) {
     state.provinceMoveSelectedPixels = new Uint32Array(0);
     state.provinceMoveBounds = null;
     updateProvinceMoveReadout();
@@ -2864,25 +3932,57 @@ function renderProvinceMoveSelection() {
     return;
   }
 
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+  const boundsData = ensureProvincePixelBounds();
+  const selectedFlags = new Uint8Array(maxPid + 1);
+  const w = state.width;
+  const h = state.height;
+  let uMinX = w;
+  let uMinY = h;
+  let uMaxX = -1;
+  let uMaxY = -1;
+
+  for (const provinceId of state.provinceMoveSelectedIds) {
+    if (provinceId > 0 && provinceId <= maxPid) {
+      selectedFlags[provinceId] = 1;
+      const bOff = provinceId * 4;
+      const pMaxX = boundsData[bOff + 2];
+      if (pMaxX >= 0) {
+        if (boundsData[bOff] < uMinX) uMinX = boundsData[bOff];
+        if (boundsData[bOff + 1] < uMinY) uMinY = boundsData[bOff + 1];
+        if (pMaxX > uMaxX) uMaxX = pMaxX;
+        if (boundsData[bOff + 3] > uMaxY) uMaxY = boundsData[bOff + 3];
+      }
+    }
+  }
+
+  if (uMaxX < 0) {
+    state.provinceMoveSelectedPixels = new Uint32Array(0);
+    state.provinceMoveBounds = null;
+    updateProvinceMoveReadout();
+    markSelectionOverlayMaskDirty();
+    return;
+  }
+
+  const maxCap = (uMaxX - uMinX + 1) * (uMaxY - uMinY + 1);
+  const scratch = new Uint32Array(maxCap);
   let count = 0;
-  let minX = state.width;
-  let minY = state.height;
+  let minX = w;
+  let minY = h;
   let maxX = -1;
   let maxY = -1;
-  for (let pixel = 0, offset = 0; pixel < state.width * state.height; pixel++, offset += 4) {
-    const packed = (
-      (state.pixelBuf[offset] << 16) |
-      (state.pixelBuf[offset + 1] << 8) |
-      state.pixelBuf[offset + 2]
-    );
-    if (!colors.has(packed)) continue;
-    const x = pixel % state.width;
-    const y = Math.floor(pixel / state.width);
-    count++;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
+
+  for (let y = uMinY; y <= uMaxY; y++) {
+    const rowBase = y * w;
+    for (let x = uMinX; x <= uMaxX; x++) {
+      const pixel = rowBase + x;
+      if (!selectedFlags[pids[pixel]]) continue;
+      scratch[count++] = pixel;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
   }
 
   if (!count) {
@@ -2893,18 +3993,9 @@ function renderProvinceMoveSelection() {
     return;
   }
 
-  const selectedPixels = new Uint32Array(count);
-  let selectedIndex = 0;
-  for (let pixel = 0, offset = 0; pixel < state.width * state.height; pixel++, offset += 4) {
-    const packed = (
-      (state.pixelBuf[offset] << 16) |
-      (state.pixelBuf[offset + 1] << 8) |
-      state.pixelBuf[offset + 2]
-    );
-    if (!colors.has(packed)) continue;
-    selectedPixels[selectedIndex++] = pixel;
-  }
-  state.provinceMoveSelectedPixels = selectedPixels;
+  state.provinceMoveSelectedPixels = count === maxCap
+    ? scratch
+    : scratch.slice(0, count);
   state.provinceMoveBounds = { minX, minY, maxX, maxY };
   updateProvinceMoveReadout();
   markSelectionOverlayMaskDirty();
@@ -2912,25 +4003,35 @@ function renderProvinceMoveSelection() {
 
 function renderProvinceMoveDragPreview() {
   const bounds = state.provinceMoveBounds;
-  if (!bounds || !state.provinceMoveSelectedPixels.length) return;
+  const selected = state.provinceMoveSelectedPixels;
+  if (!bounds || !selected.length) return;
+  ensureCanvasSize(provinceMoveCanvas);
+  ensureCanvasSize(provinceMoveHoleCanvas);
   clearProvinceMoveCanvases();
-  const cropWidth = bounds.maxX - bounds.minX + 1;
-  const cropHeight = bounds.maxY - bounds.minY + 1;
+  const w = state.width;
+  const minX = bounds.minX;
+  const minY = bounds.minY;
+  const cropWidth = bounds.maxX - minX + 1;
+  const cropHeight = bounds.maxY - minY + 1;
   const moved = provinceMoveCtx.createImageData(cropWidth, cropHeight);
   const holes = provinceMoveHoleCtx.createImageData(cropWidth, cropHeight);
-  for (const pixel of state.provinceMoveSelectedPixels) {
-    const x = pixel % state.width;
-    const y = Math.floor(pixel / state.width);
+  const movedData = moved.data;
+  const holesData = holes.data;
+  const src = state.pixelBuf;
+  for (let i = 0; i < selected.length; i++) {
+    const pixel = selected[i];
+    const y = (pixel / w) | 0;
+    const x = pixel - y * w;
     const sourceOffset = pixel * 4;
-    const cropOffset = ((y - bounds.minY) * cropWidth + x - bounds.minX) * 4;
-    moved.data[cropOffset] = state.pixelBuf[sourceOffset];
-    moved.data[cropOffset + 1] = state.pixelBuf[sourceOffset + 1];
-    moved.data[cropOffset + 2] = state.pixelBuf[sourceOffset + 2];
-    moved.data[cropOffset + 3] = 255;
-    holes.data[cropOffset + 3] = 255;
+    const cropOffset = ((y - minY) * cropWidth + x - minX) * 4;
+    movedData[cropOffset] = src[sourceOffset];
+    movedData[cropOffset + 1] = src[sourceOffset + 1];
+    movedData[cropOffset + 2] = src[sourceOffset + 2];
+    movedData[cropOffset + 3] = 255;
+    holesData[cropOffset + 3] = 255;
   }
-  provinceMoveCtx.putImageData(moved, bounds.minX, bounds.minY);
-  provinceMoveHoleCtx.putImageData(holes, bounds.minX, bounds.minY);
+  provinceMoveCtx.putImageData(moved, minX, minY);
+  provinceMoveHoleCtx.putImageData(holes, minX, minY);
   applyProvinceMoveCanvasTransform();
   scheduleSelectionOverlayRender();
 }
@@ -2968,16 +4069,16 @@ function clearSupportLasso(announce = false) {
   state.supportLassoBounds = null;
   state.supportLassoDrawing = false;
   state.supportLassoDrag = null;
-  supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
+  releaseCanvasSurface(supportLassoCanvas);
   applySupportLassoCanvasTransform();
   scheduleSelectionOverlayRender();
   if (announce) setStatus('올가미 선택 해제');
 }
 
 function renderSupportLassoOverlay() {
-  supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
   const points = state.supportLassoPoints;
   if (!points.length || state.supportLassoMode !== state.mode) {
+    releaseCanvasSurface(supportLassoCanvas);
     applySupportLassoCanvasTransform();
     return;
   }
@@ -2985,9 +4086,13 @@ function renderSupportLassoOverlay() {
   const bounds = state.supportLassoBounds;
   const selectedPixels = state.supportLassoSelectedPixels;
   if (state.supportLassoDrag && bounds && selectedPixels.length) {
+    ensureCanvasSize(supportLassoCanvas);
+    supportLassoCtx.clearRect(0, 0, supportLassoCanvas.width, supportLassoCanvas.height);
     const cropWidth = bounds.maxX - bounds.minX + 1;
     const cropHeight = bounds.maxY - bounds.minY + 1;
     const preview = supportLassoCtx.createImageData(cropWidth, cropHeight);
+    if (state.supportLassoMode === 'heightmap') ensureHeightmapLayerSurface();
+    else if (state.supportLassoMode === 'rivers') ensureRiversFullImageData();
     const source = state.supportLassoMode === 'terrain'
       ? state.terrainPixelBuf
       : (state.supportLassoMode === 'heightmap'
@@ -3008,6 +4113,8 @@ function renderSupportLassoOverlay() {
       preview.data[cropOffset + 3] = 255;
     }
     supportLassoCtx.putImageData(preview, bounds.minX, bounds.minY);
+  } else {
+    releaseCanvasSurface(supportLassoCanvas);
   }
 
   applySupportLassoCanvasTransform();
@@ -3199,9 +4306,9 @@ async function finishSupportLassoDrag() {
     else if (mode === 'heightmap') setHeightmapPixelRaw(x, y, newValue);
     else setRiverPixelRaw(x, y, newValue);
   }
-  if (mode === 'terrain') flushTerrainCanvas();
-  else if (mode === 'heightmap') flushHeightmapCanvas();
-  else flushRiversCanvas();
+  if (mode === 'terrain') flushTerrainCanvasDirty();
+  else if (mode === 'heightmap') flushHeightmapCanvasDirty();
+  else flushRiversCanvasDirty();
   if (oldChanges.length) {
     state.undoStack.push({ kind: mode, changes: oldChanges });
     state.redoStack = [];
@@ -3343,6 +4450,7 @@ function setMode(name) {
     stateEditorBar.classList.toggle('hidden', name !== 'state');
     stateEditorBar.setAttribute('aria-hidden', name !== 'state' ? 'true' : 'false');
   }
+  invalidateCanvasAreaRect();
   // 인접 모드 진입 시 영구 선/목록 자동 로드
   if (name === 'adjacency' && window.AdjMode && typeof window.AdjMode.enter === 'function') {
     window.AdjMode.enter();
@@ -3356,49 +4464,49 @@ function setMode(name) {
     if (name === 'state') {
       ensureStateImageData();
       ctx.putImageData(state.stateImageData, 0, 0);
+      state.mapCanvasBase.kind = 'state';
       canvas.style.cursor = 'pointer';
       updateSelectedStateLabel();
       loadSelectedStateProperties();
     } else if (name === 'region') {
       ensureRegionImageData();
       ctx.putImageData(state.regionImageData, 0, 0);
+      state.mapCanvasBase.kind = 'region';
       canvas.style.cursor = 'pointer';
       updateSelectedRegionLabel();
     } else if (name === 'move') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'pointer';
       renderProvinceMoveSelection();
     } else if (name === 'split') {
       // 분할 모드는 프로빈스 BMP를 그대로 보여줌 (편집은 브러시 안 함)
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'adjacency') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'terrain') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'lasso' ? 'crosshair' : 'crosshair');
       updateTerrainPaletteLabel();
     } else if (name === 'heightmap') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'coast' ? 'pointer' : 'crosshair');
       updateHeightmapBrushReadout();
     } else if (name === 'rivers') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     } else if (name === 'supply') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'pointer';
-      ensureSupplyCentroids();
-      renderSupplyOverlay();
-      refreshSupplyWarnings();
+      enterSupplyMode();
     } else if (name === 'reference') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'default';
     } else {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     }
   }
@@ -3413,10 +4521,20 @@ function setMode(name) {
   provinceMoveHoleCanvas.style.opacity = moveVisible ? '1' : '0';
   if (!moveVisible) {
     state.provinceMoveDrag = null;
+    releaseCanvasSurface(provinceMoveCanvas);
+    releaseCanvasSurface(provinceMoveHoleCanvas);
     applyProvinceMoveCanvasTransform();
   }
+  if (name !== 'region' && state.regionImageData) {
+    state.regionImageData = null;
+    state.regionImageDirty = true;
+  }
+  if (name !== 'heightmap' && name !== 'rivers') {
+    releaseStrokeOrigBuffer();
+  }
   scheduleSelectionOverlayRender();
-  protectCanvas.style.display = ['move', 'terrain', 'rivers', 'supply'].includes(name) ? 'none' : 'block';
+  const hideProtect = ['move', 'terrain', 'rivers', 'supply'].includes(name);
+  protectCanvas.style.display = hideProtect ? 'none' : 'block';
   const labels = {
     province: '프로빈스 편집',
     move: '프로빈스 이동',
@@ -3462,29 +4580,73 @@ function _pinSvg(kind) {
 }
 
 const markerSvg = $('#marker-svg');
+let markerDataRevision = 0;
+let markerRenderedRev = -1;
+let markerAnchorZoom = -1;
+let markerAnchorPanX = 0;
+let markerAnchorPanY = 0;
+let markerPanGroupEl = null;
+let markerRenderedEmpty = false;
 
 function renderMarkers() {
   // 모든 마커를 SVG로 다시 그림. 화면 좌표 = (이미지 좌표 × zoom + pan).
   if (!markerSvg) return;
 
+  const hasMarkers = Boolean(
+    (state.xcrossings && state.xcrossings.length > 0) ||
+    (state.onePxCoords && state.onePxCoords.length > 0) ||
+    (state.exclaveGroups && state.exclaveGroups.length > 0)
+  );
+
+  if (!hasMarkers) {
+    if (!markerRenderedEmpty) {
+      markerSvg.innerHTML = '';
+      markerPanGroupEl = null;
+      markerRenderedEmpty = true;
+      markerRenderedRev = markerDataRevision;
+    }
+    if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
+      window.AdjMode.render();
+    }
+    return;
+  }
+
   const z = state.zoom;
   const px0 = state.panX;
   const py0 = state.panY;
 
+  // 순수 팬(Pan) 중 앵커 여백(260px) 이내면 SVG DOM 재구축 없이 그룹 translate만 갱신
+  if (!markerRenderedEmpty &&
+      markerPanGroupEl &&
+      markerRenderedRev === markerDataRevision &&
+      markerAnchorZoom === z &&
+      Math.abs(px0 - markerAnchorPanX) <= 260 &&
+      Math.abs(py0 - markerAnchorPanY) <= 260) {
+    const dx = px0 - markerAnchorPanX;
+    const dy = py0 - markerAnchorPanY;
+    markerPanGroupEl.setAttribute('transform', `translate(${dx.toFixed(1)}, ${dy.toFixed(1)})`);
+    if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
+      window.AdjMode.render();
+    }
+    return;
+  }
+
   // 핀 끝점이 마커 위치에 오도록 translate 보정
-  // 핀 사이즈는 화면 픽셀 28×38 (가독성 + 클러터 균형)
   const PIN_W = 28;
   const PIN_H = 38;
-  const offsetX = -PIN_W / 2;        // 핀 중앙 가로 보정
-  const offsetY = -PIN_H;            // 핀 끝점이 마커 좌표에 오도록 상단 띄움
+  const offsetX = -PIN_W / 2;
+  const offsetY = -PIN_H;
+  const areaRect = getCanvasAreaRect();
+  const viewW = areaRect.width || 1440;
+  const viewH = areaRect.height || 1000;
+  const cullMargin = 320;
 
   const parts = [];
 
   function pushPin(imgX, imgY, kind) {
     const sx = imgX * z + px0;
     const sy = imgY * z + py0;
-    // 화면 밖이면 그리지 않음 (성능 + 클러터)
-    if (sx < -50 || sy < -50 || sx > markerSvg.clientWidth + 50 || sy > markerSvg.clientHeight + 50) return;
+    if (sx < -cullMargin || sy < -cullMargin || sx > viewW + cullMargin || sy > viewH + cullMargin) return;
     parts.push(
       `<svg x="${(sx + offsetX).toFixed(1)}" y="${(sy + offsetY).toFixed(1)}" ` +
       `width="${PIN_W}" height="${PIN_H}" viewBox="0 0 ${PIN_VIEWBOX_W} ${PIN_VIEWBOX_H}" ` +
@@ -3492,20 +4654,16 @@ function renderMarkers() {
     );
   }
 
-  // X-crossing: 좌표는 2x2 좌상단 → 마커 위치는 (x+1, y+1)
   if (state.xcrossings) {
     for (const [x, y] of state.xcrossings) {
       pushPin(x + 1, y + 1, 'xcross');
     }
   }
-  // One-pixel
   if (state.onePxCoords) {
     for (const [x, y] of state.onePxCoords) {
       pushPin(x + 0.5, y + 0.5, 'onepx');
     }
   }
-  // Exclave: 픽셀 수가 많을 수 있으므로 컴포넌트별 대표 1픽셀만 핀으로 표시.
-  // (각 exclave 마다 첫 픽셀)
   if (state.exclaveGroups && state.exclaveGroups.length > 0) {
     for (const grp of state.exclaveGroups) {
       if (grp.pixels && grp.pixels.length > 0) {
@@ -3515,71 +4673,101 @@ function renderMarkers() {
     }
   }
 
-  markerSvg.innerHTML = parts.join('');
+  markerSvg.innerHTML = `<g id="marker-pan-group">${parts.join('')}</g>`;
+  markerPanGroupEl = markerSvg.firstElementChild;
+  markerRenderedEmpty = false;
+  markerRenderedRev = markerDataRevision;
+  markerAnchorZoom = z;
+  markerAnchorPanX = px0;
+  markerAnchorPanY = py0;
 
-  // 인접 모드 마커도 같이 동기화 (zoom/pan 변경 시)
-  if (window.AdjMode && typeof window.AdjMode.render === 'function') {
+  if (state.mode === 'adjacency' && window.AdjMode && typeof window.AdjMode.render === 'function') {
     window.AdjMode.render();
   }
 }
 
 // 호환성: 기존 호출처가 drawXcrossingOverlay 사용 중이면 SVG 렌더로 위임
 function drawXcrossingOverlay() {
-  // overlay-canvas 비우기 (이전 잔상 제거)
-  if (overlayCanvas && overlayCanvas.width > 0) {
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  // 인접 모드가 아니면 overlay-canvas 서피스를 1x1로 반환해 VRAM을 절약
+  if (overlayCanvas && state.mode !== 'adjacency') {
+    releaseCanvasSurface(overlayCanvas);
   }
   renderMarkers();
 }
 
 // ---------- 호수/바다 보호 검정 오버레이 ----------
 function refreshProtectOverlay() {
-  // 보호 토글 OFF면 오버레이 비우기
-  protectCtx.clearRect(0, 0, protectCanvas.width, protectCanvas.height);
-  if (!state.loaded) return;
-  if (!state.protectLakes && !state.protectSea) return;
-
-  // ImageData 한 번에 만들어 putImageData
-  const w = state.width, h = state.height;
-  const out = protectCtx.createImageData(w, h);
-  const dst = out.data;
-  const src = state.pixelBuf;
-
-  // 어떤 RGB 키를 검정으로 표시할지 결정
-  const protectKeys = new Set();
-  if (state.protectLakes) {
-    for (const k of state.lakeRgbSet) protectKeys.add(k);
-  }
-  if (state.protectSea) {
-    for (const k of state.seaRgbSet) protectKeys.add(k);
-  }
-
-  if (protectKeys.size === 0) {
-    // 결과적으로 보호 RGB가 없으면 transparent 그대로
+  if (!state.loaded || (!state.protectLakes && !state.protectSea)) {
+    if (protectCanvas.width !== 1 || protectCanvas.height !== 1) {
+      protectCanvas.width = 1;
+      protectCanvas.height = 1;
+    } else {
+      protectCtx.clearRect(0, 0, 1, 1);
+    }
     return;
   }
 
-  // 캐시: packed RGB int → 검정 여부
-  const cache = new Map();
-  function isProtected(r, g, b) {
-    const key = (r << 16) | (g << 8) | b;
-    let v = cache.get(key);
-    if (v !== undefined) return v;
-    v = protectKeys.has(`${r},${g},${b}`);
-    cache.set(key, v);
-    return v;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  // 24비트 RGB 비트셋 (2MB) — 엔디언 정렬 키로 픽셀당 비트시프트 0회
+  const bits = new Uint8Array(1 << 21);
+  let hasProtected = false;
+  function addKeySet(keySet) {
+    for (const k of keySet) {
+      const c1 = k.indexOf(',');
+      const c2 = k.indexOf(',', c1 + 1);
+      if (c1 < 0 || c2 < 0) continue;
+      const r = Number(k.slice(0, c1)) & 0xff;
+      const g = Number(k.slice(c1 + 1, c2)) & 0xff;
+      const b = Number(k.slice(c2 + 1)) & 0xff;
+      const packed = isLE ? ((b << 16) | (g << 8) | r) : ((r << 16) | (g << 8) | b);
+      bits[packed >>> 3] |= 1 << (packed & 7);
+      hasProtected = true;
+    }
+  }
+  if (state.protectLakes) addKeySet(state.lakeRgbSet);
+  if (state.protectSea) addKeySet(state.seaRgbSet);
+  if (!hasProtected) {
+    if (protectCanvas.width !== 1 || protectCanvas.height !== 1) {
+      protectCanvas.width = 1;
+      protectCanvas.height = 1;
+    } else {
+      protectCtx.clearRect(0, 0, 1, 1);
+    }
+    return;
   }
 
+  const w = state.width, h = state.height;
+  if (protectCanvas.width !== w) protectCanvas.width = w;
+  if (protectCanvas.height !== h) protectCanvas.height = h;
   const total = w * h;
-  for (let i = 0; i < total; i++) {
-    const si = i * 4;
-    if (isProtected(src[si], src[si + 1], src[si + 2])) {
-      dst[si] = 0;
-      dst[si + 1] = 0;
-      dst[si + 2] = 0;
-      dst[si + 3] = 255;  // 완전 불투명 검정
+  const out = protectCtx.createImageData(w, h);
+  const dst = out.data;
+  const src = state.pixelBuf;
+  if (isLE && src.byteOffset % 4 === 0 && dst.byteOffset % 4 === 0) {
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, total);
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    let lastKey = -1;
+    let lastProt = false;
+    for (let i = 0; i < total; i++) {
+      const key = src32[i] & 0x00ffffff;
+      if (key === lastKey) {
+        if (lastProt) dst32[i] = 0xff000000;
+        continue;
+      }
+      lastKey = key;
+      lastProt = (bits[key >>> 3] & (1 << (key & 7))) !== 0;
+      if (lastProt) dst32[i] = 0xff000000;
     }
-    // 그 외는 dst 전부 0 (투명) — createImageData가 이미 0 초기화함
+  } else {
+    const byteLen = total * 4;
+    for (let si = 0; si < byteLen; si += 4) {
+      const packed = isLE
+        ? ((src[si + 2] << 16) | (src[si + 1] << 8) | src[si])
+        : ((src[si] << 16) | (src[si + 1] << 8) | src[si + 2]);
+      if (bits[packed >>> 3] & (1 << (packed & 7))) {
+        dst[si + 3] = 255;
+      }
+    }
   }
   protectCtx.putImageData(out, 0, 0);
   state.protectOverlayDirty = false;
@@ -3587,6 +4775,7 @@ function refreshProtectOverlay() {
 
 function setXcrossings(coords) {
   state.xcrossings = coords || [];
+  markerDataRevision++;
   const badge = $('#xcount-badge');
   const clearBtn = $('#btn-check-xcross-clear');
   if (badge) {
@@ -3613,6 +4802,7 @@ state.onePxCoords = [];
 
 function setOnePxMarkers(coords) {
   state.onePxCoords = coords || [];
+  markerDataRevision++;
   const badge = $('#onepx-badge');
   const clearBtn = $('#btn-check-onepx-clear');
   if (badge) {
@@ -3661,6 +4851,7 @@ state.exclaveGroups = [];   // [{rgb, size, pixels: [[x,y],...]}, ...]
 function setExclaveMarkers(exclaves) {
   // exclaves: [{rgb, size, pixels: [[x,y],...]}, ...]
   state.exclaveGroups = exclaves || [];
+  markerDataRevision++;
   const badge = $('#exclave-badge');
   if (badge) {
     if (state.exclaveGroups.length > 0) {
@@ -3677,6 +4868,7 @@ function setExclaveMarkers(exclaves) {
 
 function clearExclaveMarkers() {
   state.exclaveGroups = [];
+  markerDataRevision++;
   const badge = $('#exclave-badge');
   if (badge) badge.hidden = true;
   renderMarkers();
@@ -3784,34 +4976,39 @@ async function scanXcrossingsNear(pixels) {
   if (!state.loaded || !pixels || pixels.length === 0) return;
   const r = await window.pywebview.api.scan_xcrossings_near(pixels);
   if (!r || !r.ok) return;
-  // 새로 발견된 X-crossing을 기존 리스트에 누적 (중복 제거)
-  const existing = new Set(state.xcrossings.map(([x, y]) => `${x},${y}`));
+  const coords = r.coords || [];
+  if (state.xcrossings.length === 0 && coords.length === 0) {
+    return;
+  }
+  const packXY = (x, y) => x * 65536 + y;
+  const existing = new Set();
+  for (let i = 0; i < state.xcrossings.length; i++) {
+    const pt = state.xcrossings[i];
+    existing.add(packXY(pt[0], pt[1]));
+  }
   const merged = state.xcrossings.slice();
-  for (const [x, y] of r.coords) {
-    const key = `${x},${y}`;
+  const stillValid = new Set();
+  for (let i = 0; i < coords.length; i++) {
+    const [x, y] = coords[i];
+    const key = packXY(x, y);
+    stillValid.add(key);
     if (!existing.has(key)) {
       merged.push([x, y]);
       existing.add(key);
     }
   }
-  // 변경된 영역에서 사라진 것은 제거 (이전엔 X였는데 그 후 다른 색이 칠해져서 해소된 경우)
-  // → 후보 픽셀 주변의 좌상단 좌표를 모아 재검사
   const candidateKeys = new Set();
-  for (const p of pixels) {
-    for (let dx = -1; dx <= 0; dx++) {
-      for (let dy = -1; dy <= 0; dy++) {
-        candidateKeys.add(`${p[0]+dx},${p[1]+dy}`);
-      }
-    }
+  for (let i = 0; i < pixels.length; i++) {
+    const px = pixels[i][0];
+    const py = pixels[i][1];
+    candidateKeys.add(packXY(px - 1, py - 1));
+    candidateKeys.add(packXY(px - 1, py));
+    candidateKeys.add(packXY(px, py - 1));
+    candidateKeys.add(packXY(px, py));
   }
-  const stillValid = new Set(r.coords.map(([x, y]) => `${x},${y}`));
   const filtered = merged.filter(([x, y]) => {
-    const key = `${x},${y}`;
-    if (candidateKeys.has(key)) {
-      // 후보 영역 내라면 stillValid에 있어야만 유지
-      return stillValid.has(key);
-    }
-    return true; // 후보 외 좌표는 그대로
+    const key = packXY(x, y);
+    return candidateKeys.has(key) ? stillValid.has(key) : true;
   });
   setXcrossings(filtered);
   if (r.count > 0) {
@@ -3820,70 +5017,177 @@ async function scanXcrossingsNear(pixels) {
 }
 
 // ---------- 스테이트/전략구역 맵 렌더링 ----------
-function buildAreaImageData(assignments, areaById, selectedAreaId) {
-  const w = state.width, h = state.height;
-  const out = ctx.createImageData(w, h);
-  const dst = out.data;
-  const src = state.pixelBuf;
+function invalidatePixelProvinceIdBuffer() {
+  state.pixelProvinceIds = null;
+  state.pixelProvinceIdsDirty = true;
+  provinceBoundsData = null;
+  provinceBoundsRevision = -1;
+  provinceBoundsMaxPid = -1;
+}
 
-  // 현재까지 본 RGB의 매핑을 캐시 (각 픽셀마다 Map 조회를 피하려고)
-  const cache = new Map(); // packed RGB -> [r,g,b]
-  const rgbToPid = state.rgbToProvinceId;
-
-  // 비선택 영역의 어둡기(반투명 검정 오버레이 alpha와 동일 효과)
-  // 0.0 = 그대로, 1.0 = 완전 검정. 0.65 정도면 "도드라짐"이 느껴지지만 본래 색은 알아볼 수 있음.
-  const DIM_ALPHA = 0.65;
-
-  // 색상 결정 함수 (캐시 키는 packed int)
-  function colorFor(r, g, b) {
-    const key = (r << 16) | (g << 8) | b;
-    let cached = cache.get(key);
-    if (cached) return cached;
-    let res;
-    if (r === 0 && g === 0 && b === 0) {
-      // (0,0,0) = invalid 슬롯, 검정 그대로
-      res = [0, 0, 0];
-    } else {
-      const pidKey = `${r},${g},${b}`;
-      const pid = rgbToPid.get(pidKey);
-      if (pid === undefined) {
-        res = [0, 0, 0]; // 등록되지 않은 색 (새 프로빈스 = 미할당)
-      } else {
-        const areaId = assignments.get(pid);
-        if (areaId === undefined) {
-          res = [0, 0, 0]; // 미할당
-        } else {
-          const area = areaById.get(areaId);
-          const base = area ? area.color : [128, 128, 128];
-          if (selectedAreaId !== null && areaId !== selectedAreaId) {
-            // 비선택 영역: 본래 색 위에 반투명 검정 오버레이
-            // alpha-over: out = base * (1 - a) + 0 * a = base * (1 - a)
-            const k = 1 - DIM_ALPHA;
-            res = [
-              Math.round(base[0] * k),
-              Math.round(base[1] * k),
-              Math.round(base[2] * k),
-            ];
-          } else {
-            // 선택됐거나 선택 없음 → 본래 색 그대로
-            res = base;
-          }
-        }
-      }
-    }
-    cache.set(key, res);
-    return res;
+function ensurePixelProvinceIdBuffer() {
+  const total = state.width * state.height;
+  if (!state.pixelProvinceIdsDirty && state.pixelProvinceIds &&
+      state.pixelProvinceIds.length === total) {
+    return { pids: state.pixelProvinceIds, maxPid: state.maxProvinceId || 0 };
   }
 
-  // 픽셀 루프
+  const rgbToPid = state.rgbToProvinceId;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  let tableSize = 65536;
+  const needed = Math.max(64, rgbToPid.size * 2);
+  while (tableSize < needed) tableSize <<= 1;
+  const mask = tableSize - 1;
+  const shift = 32 - Math.round(Math.log2(tableSize));
+  const tableKeys = new Int32Array(tableSize).fill(-1);
+  const tableVals = new Uint32Array(tableSize);
+
+  let maxPid = 0;
+  for (const [rgbStr, pid] of rgbToPid) {
+    if (pid <= 0) continue;
+    const c1 = rgbStr.indexOf(',');
+    const c2 = rgbStr.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    const r = Number(rgbStr.slice(0, c1)) & 0xff;
+    const g = Number(rgbStr.slice(c1 + 1, c2)) & 0xff;
+    const b = Number(rgbStr.slice(c2 + 1)) & 0xff;
+    if (r === 0 && g === 0 && b === 0) continue;
+    const key = isLE ? ((b << 16) | (g << 8) | r) : ((r << 16) | (g << 8) | b);
+    let slot = ((key * 2654435761) >>> shift) & mask;
+    while (tableKeys[slot] !== -1 && tableKeys[slot] !== key) {
+      slot = (slot + 1) & mask;
+    }
+    tableKeys[slot] = key;
+    tableVals[slot] = pid;
+    if (pid > maxPid) maxPid = pid;
+  }
+
+  const pids = maxPid <= 65535 ? new Uint16Array(total) : new Uint32Array(total);
+  const src = state.pixelBuf;
+  if (isLE && src.byteOffset % 4 === 0) {
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, total);
+    let lastKey = -1;
+    let lastPid = 0;
+    for (let i = 0; i < total; i++) {
+      const key = src32[i] & 0x00ffffff;
+      if (key === lastKey) {
+        pids[i] = lastPid;
+        continue;
+      }
+      lastKey = key;
+      if (key === 0) {
+        lastPid = 0;
+        continue;
+      }
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      let found = 0;
+      while (true) {
+        const tk = tableKeys[slot];
+        if (tk === key) {
+          found = tableVals[slot];
+          break;
+        }
+        if (tk === -1) break;
+        slot = (slot + 1) & mask;
+      }
+      lastPid = found;
+      pids[i] = found;
+    }
+  } else {
+    let lastKey = -1;
+    let lastPid = 0;
+    for (let i = 0; i < total; i++) {
+      const si = i * 4;
+      const key = isLE
+        ? ((src[si + 2] << 16) | (src[si + 1] << 8) | src[si])
+        : ((src[si] << 16) | (src[si + 1] << 8) | src[si + 2]);
+      if (key === lastKey) {
+        pids[i] = lastPid;
+        continue;
+      }
+      lastKey = key;
+      if (key === 0) {
+        lastPid = 0;
+        continue;
+      }
+      let slot = ((key * 2654435761) >>> shift) & mask;
+      let found = 0;
+      while (true) {
+        const tk = tableKeys[slot];
+        if (tk === key) {
+          found = tableVals[slot];
+          break;
+        }
+        if (tk === -1) break;
+        slot = (slot + 1) & mask;
+      }
+      lastPid = found;
+      pids[i] = found;
+    }
+  }
+
+  state.pixelProvinceIds = pids;
+  state.pixelProvinceIdsDirty = false;
+  state.maxProvinceId = maxPid;
+  return { pids, maxPid };
+}
+
+function buildAreaImageData(assignments, areaById, selectedAreaId, reuseImageData = null) {
+  const w = state.width, h = state.height;
   const total = w * h;
-  for (let i = 0; i < total; i++) {
-    const si = i * 4;
-    const c = colorFor(src[si], src[si + 1], src[si + 2]);
-    dst[si] = c[0];
-    dst[si + 1] = c[1];
-    dst[si + 2] = c[2];
-    dst[si + 3] = 255;
+  const out = (reuseImageData && reuseImageData.width === w && reuseImageData.height === h)
+    ? reuseImageData
+    : ctx.createImageData(w, h);
+  const dst = out.data;
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+
+  const DIM_ALPHA = 0.65;
+  const dimFactor = 1 - DIM_ALPHA;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+
+  const black32 = pack32(0, 0, 0);
+  const color32ByPid = new Uint32Array(maxPid + 1);
+  color32ByPid.fill(black32);
+
+  for (const [pid, areaId] of assignments) {
+    if (pid <= 0 || pid > maxPid || areaId === undefined || areaId === null) continue;
+    const area = areaById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    if (selectedAreaId !== null && areaId !== selectedAreaId) {
+      color32ByPid[pid] = pack32(
+        Math.round(base[0] * dimFactor),
+        Math.round(base[1] * dimFactor),
+        Math.round(base[2] * dimFactor),
+      );
+    } else {
+      color32ByPid[pid] = pack32(base[0], base[1], base[2]);
+    }
+  }
+
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let i = 0; i < total; i++) {
+      dst32[i] = color32ByPid[pids[i]];
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      const c32 = color32ByPid[pids[i]];
+      const si = i * 4;
+      if (isLE) {
+        dst[si] = c32 & 0xff;
+        dst[si + 1] = (c32 >>> 8) & 0xff;
+        dst[si + 2] = (c32 >>> 16) & 0xff;
+        dst[si + 3] = 255;
+      } else {
+        dst[si] = (c32 >>> 24) & 0xff;
+        dst[si + 1] = (c32 >>> 16) & 0xff;
+        dst[si + 2] = (c32 >>> 8) & 0xff;
+        dst[si + 3] = 255;
+      }
+    }
   }
   return out;
 }
@@ -3891,7 +5195,7 @@ function buildAreaImageData(assignments, areaById, selectedAreaId) {
 function ensureStateImageData() {
   if (!state.stateImageDirty && state.stateImageData) return;
   state.stateImageData = buildAreaImageData(
-    state.assignments, state.stateById, state.selectedStateId,
+    state.assignments, state.stateById, state.selectedStateId, state.stateImageData,
   );
   state.stateImageDirty = false;
 }
@@ -3899,7 +5203,7 @@ function ensureStateImageData() {
 function ensureRegionImageData() {
   if (!state.regionImageDirty && state.regionImageData) return;
   state.regionImageData = buildAreaImageData(
-    state.regionAssignments, state.regionById, state.selectedRegionId,
+    state.regionAssignments, state.regionById, state.selectedRegionId, state.regionImageData,
   );
   state.regionImageDirty = false;
 }
@@ -3909,7 +5213,194 @@ function refreshStateImageIfActive() {
   if (state.mode === 'state') {
     ensureStateImageData();
     ctx.putImageData(state.stateImageData, 0, 0);
+    state.mapCanvasBase.kind = 'state';
   }
+}
+
+let provinceBoundsData = null;
+let provinceBoundsRevision = -1;
+let provinceBoundsMaxPid = -1;
+
+function ensureProvincePixelBounds() {
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+  if (provinceBoundsData &&
+      provinceBoundsRevision === state.provincePixelsRevision &&
+      provinceBoundsMaxPid >= maxPid) {
+    return provinceBoundsData;
+  }
+  const w = state.width;
+  const h = state.height;
+  const data = new Int32Array((maxPid + 1) * 4);
+  for (let p = 0; p <= maxPid; p++) {
+    const off = p * 4;
+    data[off] = w;
+    data[off + 1] = h;
+    data[off + 2] = -1;
+    data[off + 3] = -1;
+  }
+  for (let y = 0; y < h; y++) {
+    const rowBase = y * w;
+    let x = 0;
+    while (x < w) {
+      const pid = pids[rowBase + x];
+      const startX = x;
+      x++;
+      while (x < w && pids[rowBase + x] === pid) x++;
+      if (pid > 0) {
+        const endX = x - 1;
+        const off = pid * 4;
+        if (startX < data[off]) data[off] = startX;
+        if (y < data[off + 1]) data[off + 1] = y;
+        if (endX > data[off + 2]) data[off + 2] = endX;
+        if (y > data[off + 3]) data[off + 3] = y;
+      }
+    }
+  }
+  provinceBoundsData = data;
+  provinceBoundsRevision = state.provincePixelsRevision;
+  provinceBoundsMaxPid = maxPid;
+  return data;
+}
+
+function getProvincePixelBounds(pid) {
+  if (!pid || pid <= 0) return null;
+  const data = ensureProvincePixelBounds();
+  const off = pid * 4;
+  if (off + 3 >= data.length || data[off + 2] < 0) return null;
+  return {
+    minX: data[off],
+    minY: data[off + 1],
+    maxX: data[off + 2],
+    maxY: data[off + 3],
+  };
+}
+
+function recolorProvinceInAreaImage(areaKind, pid) {
+  const isState = areaKind === 'state';
+  const img = isState ? state.stateImageData : state.regionImageData;
+  const isDirty = isState ? state.stateImageDirty : state.regionImageDirty;
+  if (isDirty || !img) {
+    if (isState) refreshStateImageIfActive();
+    else refreshRegionImageIfActive();
+    return;
+  }
+  const pBounds = getProvincePixelBounds(pid);
+  if (!pBounds) return;
+
+  const assignments = isState ? state.assignments : state.regionAssignments;
+  const areaById = isState ? state.stateById : state.regionById;
+  const selectedAreaId = isState ? state.selectedStateId : state.selectedRegionId;
+  const areaId = assignments.get(pid);
+
+  const DIM_ALPHA = 0.65;
+  const dimFactor = 1 - DIM_ALPHA;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+
+  let color32 = pack32(0, 0, 0);
+  if (areaId !== undefined && areaId !== null) {
+    const area = areaById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    if (selectedAreaId !== null && areaId !== selectedAreaId) {
+      color32 = pack32(
+        Math.round(base[0] * dimFactor),
+        Math.round(base[1] * dimFactor),
+        Math.round(base[2] * dimFactor),
+      );
+    } else {
+      color32 = pack32(base[0], base[1], base[2]);
+    }
+  }
+
+  const { pids } = ensurePixelProvinceIdBuffer();
+  const w = state.width;
+  const dst = img.data;
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, w * state.height);
+    for (let y = pBounds.minY; y <= pBounds.maxY; y++) {
+      const rowBase = y * w;
+      for (let x = pBounds.minX; x <= pBounds.maxX; x++) {
+        const idx = rowBase + x;
+        if (pids[idx] === pid) dst32[idx] = color32;
+      }
+    }
+  } else {
+    for (let y = pBounds.minY; y <= pBounds.maxY; y++) {
+      const rowBase = y * w;
+      for (let x = pBounds.minX; x <= pBounds.maxX; x++) {
+        const idx = rowBase + x;
+        if (pids[idx] !== pid) continue;
+        const si = idx * 4;
+        if (isLE) {
+          dst[si] = color32 & 0xff;
+          dst[si + 1] = (color32 >>> 8) & 0xff;
+          dst[si + 2] = (color32 >>> 16) & 0xff;
+          dst[si + 3] = 255;
+        } else {
+          dst[si] = (color32 >>> 24) & 0xff;
+          dst[si + 1] = (color32 >>> 16) & 0xff;
+          dst[si + 2] = (color32 >>> 8) & 0xff;
+          dst[si + 3] = 255;
+        }
+      }
+    }
+  }
+
+  if (state.mode === areaKind) {
+    if (state.mapCanvasBase.kind === areaKind) {
+      ctx.putImageData(
+        img,
+        0,
+        0,
+        pBounds.minX,
+        pBounds.minY,
+        pBounds.maxX - pBounds.minX + 1,
+        pBounds.maxY - pBounds.minY + 1,
+      );
+    } else {
+      ctx.putImageData(img, 0, 0);
+      state.mapCanvasBase.kind = areaKind;
+    }
+  }
+}
+
+function markProvinceStateAssignmentDirty(pid) {
+  if (stateBorderColor32Cache && pid > 0 && pid < stateBorderColor32Cache.length) {
+    const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+    const pack32 = isLE
+      ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+      : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+    const areaId = state.assignments.get(pid);
+    if (areaId === undefined || areaId === null) {
+      stateBorderColor32Cache[pid] = pack32(0, 0, 0);
+    } else {
+      const area = state.stateById.get(areaId);
+      const base = area ? area.color : [128, 128, 128];
+      stateBorderColor32Cache[pid] = pack32(base[0], base[1], base[2]);
+    }
+  } else {
+    invalidateStateBorderColorCache();
+  }
+  const pBounds = getProvincePixelBounds(pid);
+  if (pBounds) {
+    impassableOverlay.patchBounds(pBounds);
+  } else {
+    impassableOverlay.invalidate();
+  }
+  countryOverlay.invalidate();
+  state.stateBordersDirty = true;
+  state.stateBorderImageData = null;
+  if (!pBounds) {
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
+  } else if (!state.stateBorderFullDirty) {
+    state.stateBorderDirtyBounds = mergeBoundsInto(
+      state.stateBorderDirtyBounds, pBounds,
+    );
+  }
+  scheduleProvinceBorderRender();
 }
 
 function refreshRegionImageIfActive() {
@@ -3917,6 +5408,7 @@ function refreshRegionImageIfActive() {
   if (state.mode === 'region') {
     ensureRegionImageData();
     ctx.putImageData(state.regionImageData, 0, 0);
+    state.mapCanvasBase.kind = 'region';
   }
 }
 
@@ -4223,7 +5715,8 @@ async function saveStateHistoryEditor() {
     await loadSelectedStateProperties();
     countryOverlay.invalidate();
     countryOverlay.schedule();
-    setStatus(`스테이트 ${stateId} 전체 코드 저장 완료 · 소유권·통행 불가 반영 · 기타 변경은 다시 로드 · UTF-8 BOM 없음`);
+    victoryPointOverlay.reloadIfActive();
+    setStatus(`스테이트 ${stateId} 전체 코드 저장 완료 · 소유권·통행 불가·승점 반영 · 기타 변경은 다시 로드 · UTF-8 BOM 없음`);
   } catch (error) {
     setStatus(`전체 코드 저장 실패: ${error && error.message ? error.message : error}`);
   } finally {
@@ -4257,17 +5750,15 @@ function updateSelectedRegionLabel() {
 
 // ---------- 스테이트 모드 클릭 ----------
 async function handleStateModeClick(x, y, shiftKey) {
-  // 픽셀에서 province ID와 현재 state ID 조회
-  const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!r || !r.ok) {
-    setStatus(`조회 실패: ${r ? r.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const pid = r.provinceId;
-  const sid = r.stateId;
+  const pid = provinceIdAtPixel(x, y);
+  const sid = pid !== null ? (state.assignments.get(pid) ?? null) : null;
 
   if (!shiftKey) {
-    // 일반 클릭: 그 위치의 스테이트를 선택
+    const prevSelected = state.selectedStateId;
     if (sid === null || sid === undefined) {
       state.selectedStateId = null;
       setStatus(pid === null ? '클릭한 위치는 정의되지 않은 프로빈스입니다.' : '미할당 프로빈스입니다.');
@@ -4276,7 +5767,9 @@ async function handleStateModeClick(x, y, shiftKey) {
       setStatus(`스테이트 선택: id ${sid}`);
     }
     updateSelectedStateLabel();
-    refreshStateImageIfActive();
+    if (state.selectedStateId !== prevSelected || state.stateImageDirty || state.mapCanvasBase.kind !== 'state') {
+      refreshStateImageIfActive();
+    }
     loadSelectedStateProperties();
     return;
   }
@@ -4295,39 +5788,39 @@ async function handleStateModeClick(x, y, shiftKey) {
     return;
   }
 
-  // 호수/바다 보호 토글 적용
-  const rgbStr = (r.rgb || []).join(',');
-  if (state.protectLakes && state.lakeRgbSet.has(rgbStr)) {
+  const protectedKind = protectedProvinceKindAt(x, y);
+  if (protectedKind === 'lake') {
     setStatus('호수 보호 토글에 의해 차단됨 (해당 프로빈스는 호수)');
     return;
   }
-  if (state.protectSea && state.seaRgbSet.has(rgbStr)) {
+  if (protectedKind === 'sea') {
     setStatus('바다 보호 토글에 의해 차단됨 (해당 프로빈스는 바다)');
     return;
   }
 
-  const res = await window.pywebview.api.assign_province_to_state(pid, state.selectedStateId);
+  const targetStateId = state.selectedStateId;
+  const res = await window.pywebview.api.assign_province_to_state(pid, targetStateId);
   if (!res || !res.ok) {
     setStatus(`편입 실패: ${res ? res.error : 'unknown'}`);
     return;
   }
-  state.assignments.set(pid, state.selectedStateId);
-  markStateBordersDirty();
-  setStatus(`프로빈스 ${pid} → 스테이트 ${state.selectedStateId} 편입${res.previousStateId !== null && res.previousStateId !== undefined ? ` (이전: ${res.previousStateId})` : ''}`);
+  state.assignments.set(pid, targetStateId);
+  markProvinceStateAssignmentDirty(pid);
+  setStatus(`프로빈스 ${pid} → 스테이트 ${targetStateId} 편입${res.previousStateId !== null && res.previousStateId !== undefined ? ` (이전: ${res.previousStateId})` : ''}`);
   updateSelectedStateLabel();
-  refreshStateImageIfActive();
+  recolorProvinceInAreaImage('state', pid);
 }
 
 async function handleStrategicRegionModeClick(x, y, shiftKey) {
-  const result = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!result || !result.ok) {
-    setStatus(`조회 실패: ${result ? result.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const provinceId = result.provinceId;
-  const regionId = result.strategicRegionId;
+  const provinceId = provinceIdAtPixel(x, y);
+  const regionId = provinceId !== null ? (state.regionAssignments.get(provinceId) ?? null) : null;
 
   if (!shiftKey) {
+    const prevSelected = state.selectedRegionId;
     if (regionId === null || regionId === undefined) {
       state.selectedRegionId = null;
       setStatus(provinceId === null
@@ -4338,7 +5831,9 @@ async function handleStrategicRegionModeClick(x, y, shiftKey) {
       setStatus(`전략구역 선택: id ${regionId}`);
     }
     updateSelectedRegionLabel();
-    refreshRegionImageIfActive();
+    if (state.selectedRegionId !== prevSelected || state.regionImageDirty || state.mapCanvasBase.kind !== 'region') {
+      refreshRegionImageIfActive();
+    }
     return;
   }
 
@@ -4355,43 +5850,44 @@ async function handleStrategicRegionModeClick(x, y, shiftKey) {
     return;
   }
 
-  const rgbString = (result.rgb || []).join(',');
-  if (state.protectLakes && state.lakeRgbSet.has(rgbString)) {
+  const protectedKind = protectedProvinceKindAt(x, y);
+  if (protectedKind === 'lake') {
     setStatus('호수 보호 토글에 의해 차단됨 (해당 프로빈스는 호수)');
     return;
   }
-  if (state.protectSea && state.seaRgbSet.has(rgbString)) {
+  if (protectedKind === 'sea') {
     setStatus('바다 보호 토글에 의해 차단됨 (해당 프로빈스는 바다)');
     return;
   }
 
+  const targetRegionId = state.selectedRegionId;
   const response = await window.pywebview.api.assign_province_to_strategic_region(
-    provinceId, state.selectedRegionId,
+    provinceId, targetRegionId,
   );
   if (!response || !response.ok) {
     setStatus(`전략구역 편입 실패: ${response ? response.error : 'unknown'}`);
     return;
   }
-  state.regionAssignments.set(provinceId, state.selectedRegionId);
-  setStatus(`프로빈스 ${provinceId} → 전략구역 ${state.selectedRegionId} 편입`);
+  state.regionAssignments.set(provinceId, targetRegionId);
+  setStatus(`프로빈스 ${provinceId} → 전략구역 ${targetRegionId} 편입`);
   updateSelectedRegionLabel();
-  refreshRegionImageIfActive();
+  recolorProvinceInAreaImage('region', provinceId);
 }
 
 async function unassignAreaAtPixel(x, y, areaKind) {
-  const result = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!result || !result.ok) {
-    setStatus(`조회 실패: ${result ? result.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const provinceId = result.provinceId;
+  const provinceId = provinceIdAtPixel(x, y);
   if (provinceId === null || provinceId === undefined) {
     setStatus('정의되지 않은 프로빈스는 할당을 해제할 수 없습니다.');
     return;
   }
 
   if (areaKind === 'state') {
-    if (result.stateId === null || result.stateId === undefined) {
+    const prevStateId = state.assignments.get(provinceId);
+    if (prevStateId === null || prevStateId === undefined) {
       setStatus(`프로빈스 ${provinceId}는 이미 스테이트 미할당 상태입니다.`);
       return;
     }
@@ -4403,14 +5899,15 @@ async function unassignAreaAtPixel(x, y, areaKind) {
       return;
     }
     state.assignments.delete(provinceId);
-    markStateBordersDirty();
+    markProvinceStateAssignmentDirty(provinceId);
     updateSelectedStateLabel();
-    refreshStateImageIfActive();
-    setStatus(`프로빈스 ${provinceId}: 스테이트 ${result.stateId} 할당 해제`);
+    recolorProvinceInAreaImage('state', provinceId);
+    setStatus(`프로빈스 ${provinceId}: 스테이트 ${prevStateId} 할당 해제`);
     return;
   }
 
-  if (result.strategicRegionId === null || result.strategicRegionId === undefined) {
+  const prevRegionId = state.regionAssignments.get(provinceId);
+  if (prevRegionId === null || prevRegionId === undefined) {
     setStatus(`프로빈스 ${provinceId}는 이미 전략구역 미할당 상태입니다.`);
     return;
   }
@@ -4423,8 +5920,8 @@ async function unassignAreaAtPixel(x, y, areaKind) {
   }
   state.regionAssignments.delete(provinceId);
   updateSelectedRegionLabel();
-  refreshRegionImageIfActive();
-  setStatus(`프로빈스 ${provinceId}: 전략구역 ${result.strategicRegionId} 할당 해제`);
+  recolorProvinceInAreaImage('region', provinceId);
+  setStatus(`프로빈스 ${provinceId}: 전략구역 ${prevRegionId} 할당 해제`);
 }
 
 // ---------- 페인트통 ----------
@@ -4455,7 +5952,7 @@ async function performFloodFill(x, y) {
   for (const [px, py /*, oldR, oldG, oldB*/] of changes) {
     setPixelRaw(px, py, nr, ng, nb);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   state.stateImageDirty = true;
 
@@ -4492,7 +5989,7 @@ async function performTerrainFloodFill(x, y) {
   for (const [px, py] of changes) {
     setTerrainPixelRaw(px, py, state.currentTerrainIndex);
   }
-  flushTerrainCanvas();
+  flushTerrainCanvasDirty();
   state.undoStack.push({ kind: 'terrain', changes });
   state.redoStack = [];
   updateUndoButtons();
@@ -4529,7 +6026,7 @@ async function performHeightmapProvinceFill(x, y) {
     return;
   }
   for (const [px, py] of changes) setHeightmapPixelRaw(px, py, target);
-  flushHeightmapCanvas();
+  flushHeightmapCanvasDirty();
   markWorldNormalStale();
   state.undoStack.push({ kind: 'heightmap', changes });
   state.redoStack = [];
@@ -4570,7 +6067,7 @@ async function performHeightmapCoastSmooth(x, y) {
     for (const [px, py, , newValue] of changes) {
       setHeightmapPixelRaw(px, py, newValue);
     }
-    flushHeightmapCanvas();
+    flushHeightmapCanvasDirty();
     markWorldNormalStale();
     state.undoStack.push({
       kind: 'heightmap',
@@ -4610,7 +6107,7 @@ async function performRiversProvinceFill(x, y) {
     return;
   }
   for (const [px, py] of changes) setRiverPixelRaw(px, py, target);
-  flushRiversCanvas();
+  flushRiversCanvasDirty();
   state.undoStack.push({ kind: 'rivers', changes });
   state.redoStack = [];
   updateUndoButtons();
@@ -4712,10 +6209,11 @@ async function finishProvinceMoveDrag() {
     state.stateImageDirty = true;
     state.regionImageDirty = true;
     state.protectOverlayDirty = true;
-    state.supplyCentroids = null;
+    invalidateSupplyCentroids();
     state.supplySelectionKey = '';
-    flushCanvas();
+    flushCanvasDirty();
     markProvinceBordersDirty(changes);
+    victoryPointOverlay.reloadIfActive();
   }
   renderProvinceMoveSelection();
   state.historyBusy = false;
@@ -4735,6 +6233,7 @@ function onMouseDown(e) {
   // 일회성 시각 알림이라 "다시 작업하려면 한 번 클릭"이 자연스럽다.
   if (state.exclaveGroups && state.exclaveGroups.length > 0) {
     state.exclaveGroups = [];
+    markerDataRevision++;
     const badge = $('#exclave-badge');
     if (badge) badge.hidden = true;
     renderMarkers();
@@ -4793,11 +6292,11 @@ function onMouseDown(e) {
       }
       state.brushDown = true;
       state.activeStrokeKind = 'heightmap';
-      state.heightmapStrokeOriginals = new Map();
+      ensureStrokeOrigBuffer();
       state.lastPaintX = x + 0.5;
       state.lastPaintY = y + 0.5;
       paintHeightmapBrush(x + 0.5, y + 0.5);
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       return;
     }
     if (state.mode === 'rivers') {
@@ -4812,11 +6311,11 @@ function onMouseDown(e) {
       }
       state.brushDown = true;
       state.activeStrokeKind = 'rivers';
-      state.heightmapStrokeOriginals = new Map();
+      ensureStrokeOrigBuffer();
       state.lastPaintX = x;
       state.lastPaintY = y;
       paintRiverPixel(x, y);
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       return;
     }
     if (state.mode === 'supply') {
@@ -4849,7 +6348,7 @@ function onMouseDown(e) {
           ? getTerrainIndex(x, y) : null
       );
       paintTerrainPixel(x, y);
-      flushTerrainCanvas();
+      flushTerrainCanvasDirty();
       return;
     }
 
@@ -4876,13 +6375,71 @@ function onMouseDown(e) {
     }
 
     paintPixel(x, y);
-    flushCanvas();
+    flushCanvasDirty();
   } else if (e.button === 2) {
     state.supplyRightRailIndex = null;
     // 우클릭: 시작 시점에는 아직 스포이드인지 팬인지 모른다.
     state.rightDown = true;
     state.rightDragMoved = false;
     state.rightStart = { x: e.clientX, y: e.clientY, panX: state.panX, panY: state.panY };
+  }
+}
+
+let lastHoverPx = -2;
+let lastHoverPy = -2;
+let lastHoverMode = '';
+
+function updateCursorReadout(px, py) {
+  if (!state.brushDown &&
+      px === lastHoverPx && py === lastHoverPy && state.mode === lastHoverMode) {
+    return;
+  }
+  lastHoverPx = px;
+  lastHoverPy = py;
+  lastHoverMode = state.mode;
+
+  if (px >= 0 && py >= 0 && px < state.width && py < state.height) {
+    const off = (py * state.width + px) * 4;
+    const buf = state.pixelBuf;
+    const r = buf[off], g = buf[off + 1], b = buf[off + 2];
+    if (state.mode === 'move') {
+      const provinceId = provinceIdAtPixel(px, py);
+      cursorInfoEl.textContent = provinceId === null
+        ? `(${px}, ${py})  invalid (0,0,0)`
+        : `(${px}, ${py})  프로빈스 ${provinceId}` +
+          (state.provinceMoveSelectedIds.has(provinceId) ? ' · 선택됨' : '');
+    } else if (state.mode === 'state' || state.mode === 'region') {
+      const provinceId = provinceIdAtPixel(px, py) ?? undefined;
+      const areaId = provinceId === undefined
+        ? undefined
+        : (state.mode === 'state'
+          ? state.assignments.get(provinceId)
+          : state.regionAssignments.get(provinceId));
+      const areaLabel = state.mode === 'state' ? '스테이트' : '전략구역';
+      cursorInfoEl.textContent = provinceId === undefined
+        ? `(${px}, ${py})  등록되지 않은 프로빈스`
+        : `(${px}, ${py})  프로빈스 ${provinceId} · ${areaLabel} ${areaId ?? '미할당'}`;
+    } else if (state.mode === 'heightmap' && state.heightmapEditable) {
+      const value = getHeightmapValue(px, py);
+      cursorInfoEl.textContent =
+        `(${px}, ${py})  높이 ${value} / ${(value / 10).toFixed(1)}`;
+    } else if (state.mode === 'rivers' && state.riversEditable) {
+      const index = getRiverIndex(px, py);
+      cursorInfoEl.textContent = `(${px}, ${py})  rivers.bmp #${index}`;
+    } else if (state.mode === 'terrain' && state.terrainEditable) {
+      const terrainIndex = getTerrainIndex(px, py);
+      cursorInfoEl.textContent =
+        `(${px}, ${py})  지형 #${terrainIndex} / 맵 RGB(${r}, ${g}, ${b})`;
+    } else if (state.mode === 'supply' && state.supplyEditable) {
+      const provinceId = provinceIdAtPixel(px, py);
+      cursorInfoEl.textContent = provinceId === null
+        ? `(${px}, ${py})  등록되지 않은 프로빈스`
+        : `(${px}, ${py})  프로빈스 ${provinceId} · 보급망 편집`;
+    } else {
+      cursorInfoEl.textContent = `(${px}, ${py})  RGB(${r}, ${g}, ${b})`;
+    }
+  } else if (cursorInfoEl.textContent !== '-') {
+    cursorInfoEl.textContent = '-';
   }
 }
 
@@ -4922,68 +6479,38 @@ function onMouseMove(e) {
     return;
   }
   state.lastCursorXY = [px, py];
-  updateSupportBrushPreview(e.clientX, e.clientY);
-  if (px >= 0 && py >= 0 && px < state.width && py < state.height) {
-    const [r, g, b] = getPixel(px, py);
-    if (state.mode === 'move') {
-      const provinceId = provinceIdAtPixel(px, py);
-      $('#cursor-info').textContent = provinceId === null
-        ? `(${px}, ${py})  invalid (0,0,0)`
-        : `(${px}, ${py})  프로빈스 ${provinceId}` +
-          (state.provinceMoveSelectedIds.has(provinceId) ? ' · 선택됨' : '');
-    } else if (state.mode === 'state' || state.mode === 'region') {
-      const provinceId = state.rgbToProvinceId.get(`${r},${g},${b}`);
-      const areaId = provinceId === undefined
-        ? undefined
-        : (state.mode === 'state'
-          ? state.assignments.get(provinceId)
-          : state.regionAssignments.get(provinceId));
-      const areaLabel = state.mode === 'state' ? '스테이트' : '전략구역';
-      $('#cursor-info').textContent = provinceId === undefined
-        ? `(${px}, ${py})  등록되지 않은 프로빈스`
-        : `(${px}, ${py})  프로빈스 ${provinceId} · ${areaLabel} ${areaId ?? '미할당'}`;
-    } else if (state.mode === 'heightmap' && state.heightmapEditable) {
-      const value = getHeightmapValue(px, py);
-      $('#cursor-info').textContent =
-        `(${px}, ${py})  높이 ${value} / ${(value / 10).toFixed(1)}`;
-    } else if (state.mode === 'rivers' && state.riversEditable) {
-      const index = getRiverIndex(px, py);
-      $('#cursor-info').textContent = `(${px}, ${py})  rivers.bmp #${index}`;
-    } else if (state.mode === 'terrain' && state.terrainEditable) {
-      const terrainIndex = getTerrainIndex(px, py);
-      $('#cursor-info').textContent =
-        `(${px}, ${py})  지형 #${terrainIndex} / 맵 RGB(${r}, ${g}, ${b})`;
-    } else if (state.mode === 'supply' && state.supplyEditable) {
-      const provinceId = provinceIdAtPixel(px, py);
-      $('#cursor-info').textContent = provinceId === null
-        ? `(${px}, ${py})  등록되지 않은 프로빈스`
-        : `(${px}, ${py})  프로빈스 ${provinceId} · 보급망 편집`;
-    } else {
-      $('#cursor-info').textContent = `(${px}, ${py})  RGB(${r}, ${g}, ${b})`;
-    }
-  } else {
-    $('#cursor-info').textContent = '-';
+  if (state.mode === 'heightmap') {
+    updateSupportBrushPreview(e.clientX, e.clientY);
   }
 
   if (state.brushDown && px >= 0 && py >= 0 && px < state.width && py < state.height) {
     if (state.activeStrokeKind === 'heightmap') {
-      paintHeightmapLine(state.lastPaintX, state.lastPaintY, px + 0.5, py + 0.5);
-    } else if (state.activeStrokeKind === 'rivers') {
-      if (state.currentRiverIndex === 'erase' || Number(state.currentRiverIndex) >= 3) {
-        paintRiverOrthogonalLine(state.lastPaintX, state.lastPaintY, px, py);
+      const tx = px + 0.5, ty = py + 0.5;
+      if (tx !== state.lastPaintX || ty !== state.lastPaintY) {
+        paintHeightmapLine(state.lastPaintX, state.lastPaintY, tx, ty);
+        state.lastPaintX = tx;
+        state.lastPaintY = ty;
+        flushHeightmapCanvasDirty();
       }
-    } else if (state.activeStrokeKind === 'terrain') {
-      paintTerrainLine(state.lastPaintX, state.lastPaintY, px, py);
-    } else {
-      paintLine(state.lastPaintX, state.lastPaintY, px, py);
+    } else if (px !== state.lastPaintX || py !== state.lastPaintY) {
+      if (state.activeStrokeKind === 'rivers') {
+        if (state.currentRiverIndex === 'erase' || Number(state.currentRiverIndex) >= 3) {
+          paintRiverOrthogonalLine(state.lastPaintX, state.lastPaintY, px, py);
+          flushRiversCanvasDirty();
+        }
+      } else if (state.activeStrokeKind === 'terrain') {
+        paintTerrainLine(state.lastPaintX, state.lastPaintY, px, py);
+        flushTerrainCanvasDirty();
+      } else {
+        paintLine(state.lastPaintX, state.lastPaintY, px, py);
+        flushCanvasDirty();
+      }
+      state.lastPaintX = px;
+      state.lastPaintY = py;
     }
-    state.lastPaintX = state.activeStrokeKind === 'heightmap' ? px + 0.5 : px;
-    state.lastPaintY = state.activeStrokeKind === 'heightmap' ? py + 0.5 : py;
-    if (state.activeStrokeKind === 'heightmap') flushHeightmapCanvas();
-    else if (state.activeStrokeKind === 'rivers') flushRiversCanvas();
-    else if (state.activeStrokeKind === 'terrain') flushTerrainCanvas();
-    else flushCanvas();
+    lastHoverPx = -2;
   }
+  updateCursorReadout(px, py);
 }
 
 async function onMouseUp(e) {
@@ -5021,20 +6548,25 @@ async function onMouseUp(e) {
     const strokeKind = state.activeStrokeKind || 'province';
     state.activeStrokeKind = null;
     if (strokeKind === 'heightmap' || strokeKind === 'rivers') {
-      const originals = state.heightmapStrokeOriginals;
-      state.heightmapStrokeOriginals = new Map();
-      if (originals.size > 0) {
-        const oldChanges = [];
-        const newChanges = [];
-        for (const [offset, oldValue] of originals) {
-          const x = offset % state.width;
-          const y = Math.floor(offset / state.width);
-          const newValue = strokeKind === 'heightmap'
-            ? getHeightmapValue(x, y)
-            : getRiverIndex(x, y);
-          oldChanges.push([x, y, oldValue]);
-          newChanges.push([x, y, newValue]);
+      const count = strokeOrigIndices.length;
+      if (count > 0 && strokeOrigValues) {
+        const oldChanges = new Array(count);
+        const newChanges = new Array(count);
+        const w = state.width;
+        const srcBuf = strokeKind === 'heightmap'
+          ? state.heightmapValueBuf
+          : state.riversIndexBuf;
+        for (let i = 0; i < count; i++) {
+          const offset = strokeOrigIndices[i];
+          const oldValue = strokeOrigValues[offset];
+          strokeOrigValues[offset] = -1;
+          const x = offset % w;
+          const y = (offset / w) | 0;
+          const newValue = srcBuf[offset];
+          oldChanges[i] = [x, y, oldValue];
+          newChanges[i] = [x, y, newValue];
         }
+        strokeOrigIndices.length = 0;
         state.undoStack.push({ kind: strokeKind, changes: oldChanges });
         state.redoStack = [];
         updateUndoButtons();
@@ -5056,6 +6588,8 @@ async function onMouseUp(e) {
           console.error(`${strokeKind} backend sync failed`, err);
           setStatus(`${strokeKind} 변경을 백엔드에 반영하지 못했습니다.`);
         }
+      } else {
+        strokeOrigIndices.length = 0;
       }
       return;
     }
@@ -5178,10 +6712,10 @@ function onWheel(e) {
   if (e.target.closest('.map-panels')) return;
   if (!state.loaded) return;
   e.preventDefault();
-  // 커서 위치 기준 줌
-  const rect = canvas.getBoundingClientRect();
-  const cx = e.clientX - rect.left;
-  const cy = e.clientY - rect.top;
+  // 커서 위치 기준 줌 (캐시된 #canvas-area 기준 레이아웃 리플로우 0회)
+  const rect = getCanvasAreaRect();
+  const cx = e.clientX - rect.left - state.panX;
+  const cy = e.clientY - rect.top - state.panY;
   const oldZoom = state.zoom;
   const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
   let newZoom = oldZoom * factor;
@@ -5324,7 +6858,7 @@ async function deleteProvinceUnderCursor() {
   for (const c of changes) {
     setPixelRaw(c[0], c[1], c[5], c[6], c[7]);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   // Undo 스택 등록 (changes = [x,y,oR,oG,oB,nR,nG,nB] → 표준 5-튜플로 압축)
   state.undoStack.push({
@@ -5336,6 +6870,7 @@ async function deleteProvinceUnderCursor() {
   scanXcrossingsNear(changes.map(c => [c[0], c[1]]));
   // 카운터 갱신
   refreshProvinceCount();
+  victoryPointOverlay.reloadIfActive();
   const into = r.absorbedIntoProvinceId ?? '미배정';
   setStatus(`프로빈스 ID ${r.deletedProvinceId ?? '?'} → ID ${into}에 흡수됨 (${r.pixelCount}px)`);
 }
@@ -5404,13 +6939,13 @@ async function undo() {
       if (index >= 0) state.supplyNodes.splice(index, 1);
       state.supplyTemporaryPoints.delete(stroke.node.province);
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 추가 실행취소: 프로빈스 ${stroke.node.province}`);
     } else {
       state.supplyNodes.splice(stroke.index, 0, { ...stroke.node });
       state.supplyTemporaryPoints.set(stroke.node.province, [stroke.x, stroke.y]);
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 삭제 실행취소: 프로빈스 ${stroke.node.province}`);
     }
     state.historyBusy = false;
@@ -5465,7 +7000,13 @@ async function undo() {
       state.supplyEditingRailIndex = null;
       state.supplyRailDraft = [];
       state.redoStack.push(stroke);
-      renderSupplyOverlay();
+      if (stroke.before.provinces.length === stroke.after.provinces.length &&
+          stroke.before.provinces.every((p, i) => p === stroke.after.provinces[i])) {
+        renderSupplyDraftAndSelectionOnly();
+        updateSupplyRailLevelInPlace(stroke.index, stroke.before.level);
+      } else {
+        renderSupplyOverlay();
+      }
       setStatus(`철도 ${stroke.index + 1} 수정 실행취소`);
     }
     state.historyBusy = false;
@@ -5514,11 +7055,11 @@ async function undo() {
     }
     state.redoStack.push({ kind: stroke.kind, changes: redoChanges });
     if (stroke.kind === 'heightmap') {
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       markWorldNormalStale();
       syncHeightmapChangesToBackend(stroke.changes);
     } else {
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       syncRiversChangesToBackend(stroke.changes);
     }
     updateUndoButtons();
@@ -5531,7 +7072,7 @@ async function undo() {
       setTerrainPixelRaw(x, y, terrainIndex);
     }
     state.redoStack.push({ kind: 'terrain', changes: redoChanges });
-    flushTerrainCanvas();
+    flushTerrainCanvasDirty();
     syncTerrainChangesToBackend(stroke.changes);
     updateUndoButtons();
     return;
@@ -5545,12 +7086,12 @@ async function undo() {
   const provinceHistoryKind = stroke.kind === 'province_move'
     ? 'province_move' : 'province';
   state.redoStack.push({ kind: provinceHistoryKind, changes: redoChanges });
-  flushCanvas();
+  flushCanvasDirty();
   await syncPixelGroupToBackend(stroke.changes);
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.protectOverlayDirty = true;
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
   state.supplySelectionKey = '';
   if (provinceHistoryKind === 'province_move') renderProvinceMoveSelection();
   updateUndoButtons();
@@ -5593,7 +7134,7 @@ async function redo() {
       state.supplyNodes.push({ ...stroke.node });
       state.supplyTemporaryPoints.set(stroke.node.province, [stroke.x, stroke.y]);
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 추가 다시실행: 프로빈스 ${stroke.node.province}`);
     } else {
       const index = state.supplyNodes.findIndex(
@@ -5602,7 +7143,7 @@ async function redo() {
       if (index >= 0) state.supplyNodes.splice(index, 1);
       state.supplyTemporaryPoints.delete(stroke.node.province);
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      renderSupplyHubsOnly();
       setStatus(`보급 허브 삭제 다시실행: 프로빈스 ${stroke.node.province}`);
     }
     state.historyBusy = false;
@@ -5662,7 +7203,13 @@ async function redo() {
       state.supplyEditingRailIndex = null;
       state.supplyRailDraft = [];
       state.undoStack.push(stroke);
-      renderSupplyOverlay();
+      if (stroke.before.provinces.length === stroke.after.provinces.length &&
+          stroke.before.provinces.every((p, i) => p === stroke.after.provinces[i])) {
+        renderSupplyDraftAndSelectionOnly();
+        updateSupplyRailLevelInPlace(stroke.index, stroke.after.level);
+      } else {
+        renderSupplyOverlay();
+      }
       setStatus(`철도 ${stroke.index + 1} 수정 다시실행`);
     }
     state.historyBusy = false;
@@ -5706,11 +7253,11 @@ async function redo() {
     }
     state.undoStack.push({ kind: stroke.kind, changes: undoChanges });
     if (stroke.kind === 'heightmap') {
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       markWorldNormalStale();
       syncHeightmapChangesToBackend(stroke.changes);
     } else {
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       syncRiversChangesToBackend(stroke.changes);
     }
     updateUndoButtons();
@@ -5723,7 +7270,7 @@ async function redo() {
       setTerrainPixelRaw(x, y, terrainIndex);
     }
     state.undoStack.push({ kind: 'terrain', changes: undoChanges });
-    flushTerrainCanvas();
+    flushTerrainCanvasDirty();
     syncTerrainChangesToBackend(stroke.changes);
     updateUndoButtons();
     return;
@@ -5737,12 +7284,12 @@ async function redo() {
   const provinceHistoryKind = stroke.kind === 'province_move'
     ? 'province_move' : 'province';
   state.undoStack.push({ kind: provinceHistoryKind, changes: undoChanges });
-  flushCanvas();
+  flushCanvasDirty();
   await syncPixelGroupToBackend(stroke.changes);
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.protectOverlayDirty = true;
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
   state.supplySelectionKey = '';
   if (provinceHistoryKind === 'province_move') renderProvinceMoveSelection();
   updateUndoButtons();
@@ -5777,9 +7324,16 @@ async function syncRiversChangesToBackend(changes) {
 }
 
 async function syncPixelGroupToBackend(changes) {
-  // changes 는 [[x, y, r, g, b], ...] (적용해야 할 RGB)
-  // RGB별로 그룹핑해서 apply_stroke 여러 번 호출 (호수/바다 보호는 OFF로 보내야
-  // 정확히 되돌릴 수 있다 — undo는 사용자 의도와 무관하게 정확 복원이 우선).
+  if (!changes || changes.length === 0) return;
+  if (typeof window.pywebview.api.apply_province_changes === 'function') {
+    try {
+      await window.pywebview.api.apply_province_changes(changes);
+      return;
+    } catch (err) {
+      console.error('undo/redo batch backend sync failed', err);
+      return;
+    }
+  }
   const byColor = new Map();
   for (const [x, y, r, g, b] of changes) {
     const k = rgbKey(r, g, b);
@@ -5788,7 +7342,6 @@ async function syncPixelGroupToBackend(changes) {
   }
   for (const { rgb, pixels } of byColor.values()) {
     try {
-      // Undo/Redo는 부모 카운터에 영향 주지 않도록 track_parents=false
       await window.pywebview.api.apply_stroke(pixels, rgb, false, false, null, false);
     } catch (err) {
       console.error('undo/redo backend sync failed', err);
@@ -5851,7 +7404,8 @@ async function applyLoadedMap(result) {
     level: Number(railway.level),
     provinces: (railway.provinces || []).map(Number),
   }));
-  state.supplyCentroids = null;
+  invalidateSupplyCentroids();
+  resetSupplySvgCache();
   state.supplyTemporaryPoints = new Map();
   state.supplyRailDraft = [];
   state.supplyRailAnchor = null;
@@ -5863,6 +7417,9 @@ async function applyLoadedMap(result) {
 
   state.lakeRgbSet = new Set((result.lakeRgbs || []).map(([r, g, b]) => rgbKey(r, g, b)));
   state.seaRgbSet = new Set((result.seaRgbs || []).map(([r, g, b]) => rgbKey(r, g, b)));
+  invalidateWaterRgbBitsets();
+  releaseStrokeOrigBuffer();
+  invalidateCanvasAreaRect();
 
   // 스테이트 색상/매핑 룩업 테이블
   state.countryColors = new Map(Object.entries(result.countryColors || {}));
@@ -5896,6 +7453,7 @@ async function applyLoadedMap(result) {
   state.stateHistoryBusy = false;
   $('#state-history-dialog').classList.add('hidden');
   state.selectedRegionId = null;
+  state.stateImageData = null;
   state.stateImageDirty = true;
   state.regionImageDirty = true;
   state.stateBorderImageData = null;
@@ -5905,26 +7463,17 @@ async function applyLoadedMap(result) {
 
   canvas.width = state.width;
   canvas.height = state.height;
-  overlayCanvas.width = state.width;
-  overlayCanvas.height = state.height;
-  protectCanvas.width = state.width;
-  protectCanvas.height = state.height;
-  heightmapLayerCanvas.width = state.width;
-  heightmapLayerCanvas.height = state.height;
-  riversLayerCanvas.width = state.width;
-  riversLayerCanvas.height = state.height;
-  terrainLayerCanvas.width = state.width;
-  terrainLayerCanvas.height = state.height;
+  releaseCanvasSurface(overlayCanvas);
+  releaseCanvasSurface(protectCanvas);
+  releaseHeightmapLayerSurface();
+  releaseCanvasSurface(riversLayerCanvas);
+  releaseCanvasSurface(terrainLayerCanvas);
   supplySvg.setAttribute('width', String(state.width));
   supplySvg.setAttribute('height', String(state.height));
-  supplySelectionCanvas.width = state.width;
-  supplySelectionCanvas.height = state.height;
-  provinceMoveHoleCanvas.width = state.width;
-  provinceMoveHoleCanvas.height = state.height;
-  provinceMoveCanvas.width = state.width;
-  provinceMoveCanvas.height = state.height;
-  supportLassoCanvas.width = state.width;
-  supportLassoCanvas.height = state.height;
+  releaseSupplySelectionSurface();
+  releaseCanvasSurface(provinceMoveHoleCanvas);
+  releaseCanvasSurface(provinceMoveCanvas);
+  releaseCanvasSurface(supportLassoCanvas);
   state.provinceMoveSelectedIds = new Set();
   state.provinceMoveSelectedPixels = new Uint32Array(0);
   state.provinceMoveBounds = null;
@@ -5937,26 +7486,20 @@ async function applyLoadedMap(result) {
   state.supportLassoDrag = null;
   selectionOverlayMaskDirty = true;
   scheduleSelectionOverlayRender();
-  supportLassoCtx.clearRect(0, 0, state.width, state.height);
-  state.supplySelectionImageData = supplySelectionCtx.createImageData(
-    state.width, state.height,
-  );
-  state.supplySelectionPixelBuf = state.supplySelectionImageData.data;
-  state.supplySelectionKey = '';
 
-  // 레이어 BMP들을 비동기 로드 (실패해도 본체에 영향 없음)
-  try {
-    await loadHeightmapEditorData(result.heightmapImageDataUrl);
-  } catch (error) {
+  // 프로빈스 본체 + 보조 레이어 이미지들을 병렬 디코딩
+  const provincesImagePromise = loadImageElement(result.imageDataUrl);
+  const heightmapTask = loadHeightmapEditorData(result.heightmapImageDataUrl).catch(error => {
     console.warn('heightmap editor data load failed', error);
     state.heightmapEditable = false;
     state.heightmapImageData = null;
     state.heightmapPixelBuf = null;
     state.heightmapValueBuf = null;
-  }
-  try {
-    await loadRiversEditorData(result.riversIndexDataUrl, result.riversPalette || []);
-  } catch (error) {
+  });
+  const riversTask = loadRiversEditorData(
+    result.riversIndexDataUrl,
+    result.riversPalette || [],
+  ).catch(async error => {
     console.warn('rivers editor data load failed', error);
     state.riversEditable = false;
     state.riversImageData = null;
@@ -5964,17 +7507,37 @@ async function applyLoadedMap(result) {
     state.riversFullImageData = null;
     state.riversFullPixelBuf = null;
     state.riversIndexBuf = null;
-    loadOverlayLayer(riversLayerCanvas, riversLayerCtx, result.riversImageDataUrl);
-  }
-  try {
-    await loadTerrainEditorData(
-      result.terrainImageDataUrl,
-      result.terrainIndexDataUrl,
-    );
-  } catch (error) {
+    if (result.riversImageDataUrl) {
+      const fallbackImg = await loadImageElement(result.riversImageDataUrl).catch(() => null);
+      if (fallbackImg) {
+        const tmp = document.createElement('canvas');
+        tmp.width = state.width;
+        tmp.height = state.height;
+        const tmpCtx = tmp.getContext('2d', { willReadFrequently: true });
+        tmpCtx.imageSmoothingEnabled = false;
+        tmpCtx.drawImage(fallbackImg, 0, 0);
+        releaseDecodedImage(fallbackImg);
+        state.riversImageData = tmpCtx.getImageData(0, 0, state.width, state.height);
+        state.riversPixelBuf = state.riversImageData.data;
+        tmp.width = 1;
+        tmp.height = 1;
+      }
+    }
+  });
+  const terrainTask = loadTerrainEditorData(
+    result.terrainImageDataUrl,
+    result.terrainIndexDataUrl,
+  ).catch(error => {
     console.warn('terrain editor data load failed', error);
     state.terrainEditable = false;
-  }
+  });
+
+  const [provincesImage] = await Promise.all([
+    provincesImagePromise,
+    heightmapTask,
+    riversTask,
+    terrainTask,
+  ]);
   state.terrainEditable = Boolean(
     state.terrainEditable &&
     state.terrainImageData &&
@@ -5982,11 +7545,10 @@ async function applyLoadedMap(result) {
     state.terrainPalette.length === 256
   );
   state.heightmapEditable = Boolean(
-    state.heightmapEditable && state.heightmapImageData && state.heightmapValueBuf
+    state.heightmapEditable && state.heightmapValueBuf
   );
   state.riversEditable = Boolean(
-    state.riversEditable && state.riversImageData &&
-    state.riversFullImageData && state.riversIndexBuf
+    state.riversEditable && state.riversImageData && state.riversIndexBuf
   );
 
   const terrainSelect = $('#terrain-palette-select');
@@ -6042,22 +7604,29 @@ async function applyLoadedMap(result) {
       : '보급망 파일을 사용할 수 없음';
   }
   refreshSupplyRailList();
-  renderSupplyOverlay();
   updateHeightmapBrushReadout();
 
-  // 이미지 로드 → ImageData로
-  const img = new Image();
-  img.decoding = 'sync';
-  await new Promise((resolve, reject) => {
-    img.onload = resolve;
-    img.onerror = reject;
-    img.src = result.imageDataUrl;
-  });
+  // 병렬 디코딩된 프로빈스 이미지 → ImageData 추출
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(img, 0, 0);
+  if (provincesImage) {
+    ctx.drawImage(provincesImage, 0, 0);
+    releaseDecodedImage(provincesImage);
+  }
   state.imageData = ctx.getImageData(0, 0, state.width, state.height);
   state.pixelBuf = state.imageData.data;
-  renderSupplyOverlay();
+  resetDirtyRect(dirtyRects.province);
+  resetDirtyRect(dirtyRects.terrain);
+  resetDirtyRect(dirtyRects.heightmap);
+  resetDirtyRect(dirtyRects.rivers);
+  state.provincePixelsRevision++;
+  if (provincesImage && activeCountryFillRevision() === -1) {
+    recordProvinceCanvasState();
+  } else {
+    state.mapCanvasBase.kind = null;
+    state.mapCanvasBase.revision = -1;
+    state.mapCanvasBase.countryFillRev = -1;
+  }
+  invalidatePixelProvinceIdBuffer();
 
   // 초기 줌: 캔버스 영역에 맞게 fit
   const wrap = $('#canvas-area');
@@ -6078,6 +7647,9 @@ async function applyLoadedMap(result) {
   state.stateImageDirty = true;
   state.stateBorderImageData = null;
   state.stateBordersDirty = true;
+  state.stateBorderFullDirty = true;
+  state.stateBorderDirtyBounds = null;
+  invalidateStateBorderColorCache();
   setXcrossings([]);  // 마커 초기화
   setOnePxMarkers([]);
   clearExclaveMarkers();
@@ -6097,9 +7669,13 @@ async function applyLoadedMap(result) {
   updateSelectedStateLabel();
 
   setStatus(`로드 완료: ${result.provinceCount}개 프로빈스 / ${result.width}×${result.height} / 스테이트 ${state.states.length}개`);
-  // 카운터 초기 표시
-  updateProvinceCountLabel(result.provinceCount);
-  refreshProvinceCount();  // 더 정확한 라이브 카운트로 덮어쓰기
+  // 카운터 초기 표시 (백엔드 병렬 로드 시 이미 계산된 경우 추가 IPC 호출 생략)
+  if (typeof result.liveProvinceCount === 'number') {
+    updateProvinceCountLabel(result.liveProvinceCount);
+  } else {
+    updateProvinceCountLabel(result.provinceCount);
+    refreshProvinceCount();
+  }
 }
 
 // ---------- 자동 분할 ----------
@@ -6159,7 +7735,7 @@ async function runAutoSplit() {
   for (const c of changes) {
     setPixelRaw(c[0], c[1], c[5], c[6], c[7]);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   state.stateImageDirty = true;
 
@@ -6431,18 +8007,23 @@ async function onSaveConfirm() {
       state.regionAssignments = new Map(r.regionAssignments);
     }
     if (state.mode === 'buildings') await buildingEditor.setActive(true);
+    invalidateWaterRgbBitsets();
+    invalidatePixelProvinceIdBuffer();
     provinceIdOverlay.invalidate();
     provinceIdOverlay.schedule();
     // 할당 맵 캐시 무효화 (탭 다시 들어가면 재구성)
     state.stateImageDirty = true;
     state.regionImageDirty = true;
     markStateBordersDirty();
+    victoryPointOverlay.reloadIfActive();
     if (state.mode === 'state') {
       ensureStateImageData();
       ctx.putImageData(state.stateImageData, 0, 0);
+      state.mapCanvasBase.kind = 'state';
     } else if (state.mode === 'region') {
       ensureRegionImageData();
       ctx.putImageData(state.regionImageData, 0, 0);
+      state.mapCanvasBase.kind = 'region';
     }
     updateSelectedStateLabel();
     updateSelectedRegionLabel();
@@ -6755,7 +8336,7 @@ window.addEventListener('pywebviewready', () => {
   const stateBorderWidth = $('#layer-state-border-width');
   const stateBorderWidthReadout = $('#layer-state-border-width-readout');
   stateBorderWidth.addEventListener('input', () => {
-    const width = Math.max(0.1, Number(stateBorderWidth.value) || 1.1);
+    const width = Math.max(0.1, Number(stateBorderWidth.value) || 2.5);
     stateBorderWidthReadout.textContent = `${width.toFixed(2)}px`;
     scheduleProvinceBorderRender();
   });
@@ -6773,6 +8354,254 @@ window.addEventListener('pywebviewready', () => {
     $('#layer-country-border-width-readout').textContent = `${Number(event.target.value).toFixed(2)}px`;
     countryOverlay.schedule();
   });
+
+  (function initBorderColorPickers() {
+    const configs = [
+      {
+        kind: 'province',
+        stateKey: 'provinceBorderRgb',
+        defaultRgb: [255, 255, 255],
+        dotSelector: '.province-border-color',
+        onChange: () => scheduleProvinceBorderRender(),
+      },
+      {
+        kind: 'state',
+        stateKey: 'stateBorderRgb',
+        defaultRgb: [255, 255, 255],
+        dotSelector: '.state-border-color',
+        onChange: () => scheduleProvinceBorderRender(),
+      },
+      {
+        kind: 'country',
+        stateKey: 'countryBorderRgb',
+        defaultRgb: [255, 255, 0],
+        dotSelector: '.country-border-color',
+        onChange: () => countryOverlay.schedule(),
+      },
+    ];
+    const presets = [
+      [255, 255, 255],
+      [255, 255, 0],
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 255, 255],
+      [56, 200, 255],
+      [255, 0, 255],
+      [255, 128, 0],
+    ];
+
+    function hsvToRgb(h, s, v) {
+      const c = v * s;
+      const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+      const m = v - c;
+      let r1 = 0, g1 = 0, b1 = 0;
+      if (h < 60) [r1, g1, b1] = [c, x, 0];
+      else if (h < 120) [r1, g1, b1] = [x, c, 0];
+      else if (h < 180) [r1, g1, b1] = [0, c, x];
+      else if (h < 240) [r1, g1, b1] = [0, x, c];
+      else if (h < 300) [r1, g1, b1] = [x, 0, c];
+      else [r1, g1, b1] = [c, 0, x];
+      return [
+        Math.round((r1 + m) * 255),
+        Math.round((g1 + m) * 255),
+        Math.round((b1 + m) * 255),
+      ];
+    }
+
+    function rgbToHsv(r, g, b) {
+      const rf = r / 255, gf = g / 255, bf = b / 255;
+      const max = Math.max(rf, gf, bf), min = Math.min(rf, gf, bf);
+      const d = max - min;
+      let h = 0;
+      if (d > 1e-6) {
+        if (max === rf) h = 60 * (((gf - bf) / d) % 6);
+        else if (max === gf) h = 60 * ((bf - rf) / d + 2);
+        else h = 60 * ((rf - gf) / d + 4);
+        if (h < 0) h += 360;
+      }
+      return [h, max === 0 ? 0 : d / max, max];
+    }
+
+    const controllers = new Map();
+
+    function closeAllDrawers(exceptKind = null) {
+      for (const [kind, ctrl] of controllers) {
+        if (kind === exceptKind) continue;
+        ctrl.drawer.hidden = true;
+        ctrl.trigger.setAttribute('aria-expanded', 'false');
+      }
+    }
+
+    for (const cfg of configs) {
+      const trigger = $(`[data-border-color-trigger="${cfg.kind}"]`);
+      const drawer = $(`#border-color-drawer-${cfg.kind}`);
+      const dot = $(cfg.dotSelector);
+      if (!trigger || !drawer || !dot) continue;
+
+      let [hue, sat, val] = rgbToHsv(...state[cfg.stateKey]);
+      let built = false;
+      let svWrap, svCanvas, svCtx, cursor, hueInput, rInput, gInput, bInput, hexReadout;
+
+      function ensureBuilt() {
+        if (built) return;
+        built = true;
+        drawer.innerHTML = `
+          <div class="border-palette-canvas-wrap">
+            <canvas class="border-palette-sv" width="210" height="92"></canvas>
+            <span class="border-palette-cursor" aria-hidden="true"></span>
+          </div>
+          <input type="range" class="border-palette-hue" min="0" max="360" step="1"
+                 value="${Math.round(hue)}" aria-label="색상 (Hue)" />
+          <div class="border-palette-presets">
+            ${presets.map(([pr, pg, pb]) => {
+              const hex = rgbToHex([pr, pg, pb]).toUpperCase();
+              return `<button type="button" class="border-preset-swatch" data-rgb="${pr},${pg},${pb}" style="background:${hex}" title="${hex}"></button>`;
+            }).join('')}
+            <button type="button" class="border-color-reset" title="기본 색상으로 복원">기본값</button>
+          </div>
+          <div class="border-rgb-inputs">
+            <label>R<input type="number" data-ch="0" min="0" max="255" step="1" /></label>
+            <label>G<input type="number" data-ch="1" min="0" max="255" step="1" /></label>
+            <label>B<input type="number" data-ch="2" min="0" max="255" step="1" /></label>
+            <span class="rgb-text border-hex-readout"></span>
+          </div>
+        `;
+        svWrap = drawer.querySelector('.border-palette-canvas-wrap');
+        svCanvas = drawer.querySelector('.border-palette-sv');
+        svCtx = svCanvas.getContext('2d');
+        cursor = drawer.querySelector('.border-palette-cursor');
+        hueInput = drawer.querySelector('.border-palette-hue');
+        rInput = drawer.querySelector('input[data-ch="0"]');
+        gInput = drawer.querySelector('input[data-ch="1"]');
+        bInput = drawer.querySelector('input[data-ch="2"]');
+        hexReadout = drawer.querySelector('.border-hex-readout');
+
+        let draggingSv = false;
+        svWrap.addEventListener('pointerdown', event => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          draggingSv = true;
+          svWrap.setPointerCapture?.(event.pointerId);
+          pickFromPointer(event);
+        });
+        svWrap.addEventListener('pointermove', event => {
+          if (!draggingSv) return;
+          pickFromPointer(event);
+        });
+        const endSvDrag = event => {
+          if (!draggingSv) return;
+          draggingSv = false;
+          svWrap.releasePointerCapture?.(event.pointerId);
+        };
+        svWrap.addEventListener('pointerup', endSvDrag);
+        svWrap.addEventListener('pointercancel', endSvDrag);
+
+        hueInput.addEventListener('input', () => {
+          hue = Math.max(0, Math.min(360, Number(hueInput.value) || 0));
+          if (sat < 0.02 && val > 0.98) sat = 1;
+          applyRgb(hsvToRgb(hue, sat, val), false);
+        });
+
+        for (const numInput of [rInput, gInput, bInput]) {
+          numInput.addEventListener('input', () => {
+            applyRgb([rInput.value, gInput.value, bInput.value], true);
+          });
+        }
+
+        drawer.addEventListener('click', event => {
+          const swatch = event.target.closest('.border-preset-swatch');
+          if (swatch && swatch.dataset.rgb) {
+            const parts = swatch.dataset.rgb.split(',').map(Number);
+            applyRgb(parts, true);
+            return;
+          }
+          if (event.target.closest('.border-color-reset')) {
+            applyRgb(cfg.defaultRgb.slice(), true);
+          }
+        });
+      }
+
+      function drawSvSquare() {
+        const w = svCanvas.width, h = svCanvas.height;
+        const [hr, hg, hb] = hsvToRgb(hue, 1, 1);
+        svCtx.fillStyle = `rgb(${hr}, ${hg}, ${hb})`;
+        svCtx.fillRect(0, 0, w, h);
+        const whiteGrad = svCtx.createLinearGradient(0, 0, w, 0);
+        whiteGrad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        whiteGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        svCtx.fillStyle = whiteGrad;
+        svCtx.fillRect(0, 0, w, h);
+        const blackGrad = svCtx.createLinearGradient(0, 0, 0, h);
+        blackGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        blackGrad.addColorStop(1, 'rgba(0, 0, 0, 1)');
+        svCtx.fillStyle = blackGrad;
+        svCtx.fillRect(0, 0, w, h);
+      }
+
+      function syncUi(rgb, updateHsv = true) {
+        const hex = rgbToHex(rgb).toUpperCase();
+        dot.style.background = hex;
+        if (!built) return;
+        if (updateHsv) {
+          const [nh, ns, nv] = rgbToHsv(rgb[0], rgb[1], rgb[2]);
+          if (ns > 1e-4) hue = nh;
+          sat = ns;
+          val = nv;
+          hueInput.value = String(Math.round(hue));
+        }
+        drawSvSquare();
+        cursor.style.left = `${(sat * 100).toFixed(1)}%`;
+        cursor.style.top = `${((1 - val) * 100).toFixed(1)}%`;
+        rInput.value = String(rgb[0]);
+        gInput.value = String(rgb[1]);
+        bInput.value = String(rgb[2]);
+        hexReadout.textContent = hex;
+      }
+
+      function applyRgb(nextRgb, updateHsv = true) {
+        const clamped = [
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[0]) || 0))),
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[1]) || 0))),
+          Math.max(0, Math.min(255, Math.round(Number(nextRgb[2]) || 0))),
+        ];
+        state[cfg.stateKey] = clamped;
+        syncUi(clamped, updateHsv);
+        cfg.onChange();
+      }
+
+      function pickFromPointer(event) {
+        const rect = svWrap.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        sat = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        val = Math.max(0, Math.min(1, 1 - (event.clientY - rect.top) / rect.height));
+        applyRgb(hsvToRgb(hue, sat, val), false);
+      }
+
+      trigger.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const opening = drawer.hidden;
+        closeAllDrawers(cfg.kind);
+        drawer.hidden = !opening;
+        trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (opening) {
+          ensureBuilt();
+          syncUi(state[cfg.stateKey], true);
+        }
+      });
+
+      syncUi(state[cfg.stateKey], false);
+      controllers.set(cfg.kind, { trigger, drawer });
+    }
+
+    document.addEventListener('pointerdown', event => {
+      if (event.target.closest('.border-layer-group')) return;
+      closeAllDrawers();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeAllDrawers();
+    });
+  })();
 
   const referenceList = $('#reference-layer-list');
   function referenceLayerForEvent(event) {
@@ -6892,15 +8721,22 @@ window.addEventListener('pywebviewready', () => {
   $('#canvas-area').addEventListener('wheel', onWheel, { passive: false });
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', () => {
+    invalidateCanvasAreaRect();
     scheduleProvinceBorderRender();
     scheduleSelectionOverlayRender();
   });
+  window.addEventListener('scroll', invalidateCanvasAreaRect, { passive: true });
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(invalidateCanvasAreaRect).observe(canvasAreaEl);
+  }
   provinceBorderCanvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     provinceBorderRenderer = null;
     state.provinceBordersDirty = true;
     state.provinceBorderDirtyBounds = null;
     state.stateBordersDirty = true;
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
     state.stateBorderImageData = null;
     provinceBorderCanvas.style.display = 'none';
     setStatus('GPU 경계 렌더러가 일시 중단되었습니다.');
@@ -6910,6 +8746,8 @@ window.addEventListener('pywebviewready', () => {
     state.provinceBordersDirty = true;
     state.provinceBorderDirtyBounds = null;
     state.stateBordersDirty = true;
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
     state.stateBorderImageData = null;
     refreshProvinceBorders(true);
   });
@@ -7145,6 +8983,7 @@ window.addEventListener('pywebviewready', () => {
         alert(msg);
         if (!dryRun) {
           hideDialog();
+          victoryPointOverlay.reloadIfActive();
           // 저장 후 메모리 상태도 최신으로. 간단히 페이지 reload는 너무 강하니
           // 사용자에게 안내만.
           // (실제 메모리 동기화는 self.provinces가 백엔드에서 갱신됨)
@@ -7340,6 +9179,32 @@ window.AdjMode = (function () {
     svg.innerHTML = parts.join('');
   }
 
+  let prevAdjMaskRects = [];
+
+  function paintAdjRectMask(rx0, ry0, rx1, ry1, useFrom, fr, fg, fb, useTo, tr, tg, tb) {
+    const src = state.imageData.data;
+    const W = state.width;
+    const rw = rx1 - rx0 + 1;
+    const rh = ry1 - ry0 + 1;
+    if (rw <= 0 || rh <= 0) return;
+    const sub = overlayCtx.createImageData(rw, rh);
+    const out = sub.data;
+    for (let y = ry0; y <= ry1; y++) {
+      let srcOff = (y * W + rx0) * 4;
+      let dstOff = (y - ry0) * rw * 4;
+      for (let x = rx0; x <= rx1; x++, srcOff += 4, dstOff += 4) {
+        const r = src[srcOff], g = src[srcOff + 1], b = src[srcOff + 2];
+        if (useFrom && r === fr && g === fg && b === fb) {
+          out[dstOff] = 255; out[dstOff + 1] = 140; out[dstOff + 2] = 0; out[dstOff + 3] = 140;
+        } else if (useTo && r === tr && g === tg && b === tb) {
+          out[dstOff] = 0; out[dstOff + 1] = 200; out[dstOff + 2] = 220; out[dstOff + 3] = 140;
+        }
+      }
+    }
+    overlayCtx.putImageData(sub, rx0, ry0);
+    prevAdjMaskRects.push({ x: rx0, y: ry0, w: rw, h: rh });
+  }
+
   // ── 프로빈스 영역 색칠 (overlay-canvas) ──
   // 선택된 프로빈스 RGB와 일치하는 모든 픽셀을 반투명으로 칠한다.
   // From=주황, To=청록. 캔버스 좌표는 이미지 픽셀 그대로 (transform이 알아서 적용).
@@ -7350,29 +9215,52 @@ window.AdjMode = (function () {
     // 인접 모드 아닐 때는 손대지 않음 (다른 모드의 overlay 잔상 보호)
     if (state.mode !== 'adjacency') return;
 
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    if (!fromRgb && !toRgb) return;
+    if (!fromRgb && !toRgb) {
+      prevAdjMaskRects = [];
+      releaseCanvasSurface(overlayCanvas);
+      return;
+    }
     if (!state.imageData) return;
 
-    const src = state.imageData.data;
     const W = state.width, H = state.height;
-    const dst = overlayCtx.createImageData(W, H);
-    const out = dst.data;
+    const resized = ensureCanvasSize(overlayCanvas, W, H);
+    if (!resized && prevAdjMaskRects.length > 0) {
+      for (const rect of prevAdjMaskRects) {
+        overlayCtx.clearRect(rect.x, rect.y, rect.w, rect.h);
+      }
+    }
+    prevAdjMaskRects = [];
 
     const [fr, fg, fb] = fromRgb || [-1, -1, -1];
     const [tr, tg, tb] = toRgb || [-1, -1, -1];
+    const bFrom = (fromRgb && fromId !== null) ? getProvincePixelBounds(fromId) : null;
+    const bTo = (toRgb && toId !== null) ? getProvincePixelBounds(toId) : null;
 
-    for (let i = 0; i < src.length; i += 4) {
-      const r = src[i], g = src[i+1], b = src[i+2];
-      if (fromRgb && r === fr && g === fg && b === fb) {
-        // 주황 반투명
-        out[i] = 255; out[i+1] = 140; out[i+2] = 0; out[i+3] = 140;
-      } else if (toRgb && r === tr && g === tg && b === tb) {
-        // 청록 반투명
-        out[i] = 0; out[i+1] = 200; out[i+2] = 220; out[i+3] = 140;
-      }
+    if ((fromRgb && !bFrom) || (toRgb && !bTo)) {
+      paintAdjRectMask(0, 0, W - 1, H - 1, Boolean(fromRgb), fr, fg, fb, Boolean(toRgb), tr, tg, tb);
+      return;
     }
-    overlayCtx.putImageData(dst, 0, 0);
+    if (bFrom && bTo) {
+      const overlaps =
+        bFrom.minX <= bTo.maxX && bTo.minX <= bFrom.maxX &&
+        bFrom.minY <= bTo.maxY && bTo.minY <= bFrom.maxY;
+      if (overlaps) {
+        paintAdjRectMask(
+          Math.min(bFrom.minX, bTo.minX),
+          Math.min(bFrom.minY, bTo.minY),
+          Math.max(bFrom.maxX, bTo.maxX),
+          Math.max(bFrom.maxY, bTo.maxY),
+          true, fr, fg, fb, true, tr, tg, tb,
+        );
+      } else {
+        paintAdjRectMask(bFrom.minX, bFrom.minY, bFrom.maxX, bFrom.maxY, true, fr, fg, fb, false, -1, -1, -1);
+        paintAdjRectMask(bTo.minX, bTo.minY, bTo.maxX, bTo.maxY, false, -1, -1, -1, true, tr, tg, tb);
+      }
+    } else if (bFrom) {
+      paintAdjRectMask(bFrom.minX, bFrom.minY, bFrom.maxX, bFrom.maxY, true, fr, fg, fb, false, -1, -1, -1);
+    } else if (bTo) {
+      paintAdjRectMask(bTo.minX, bTo.minY, bTo.maxX, bTo.maxY, false, -1, -1, -1, true, tr, tg, tb);
+    }
   }
 
   async function handleClick(x, y) {
@@ -7385,12 +9273,14 @@ window.AdjMode = (function () {
       hint.classList.add('warn');
       return;
     }
-    // 백엔드에서 정확한 프로빈스 ID 조회
-    let pid = null;
-    try {
-      const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
-      if (r && r.ok) pid = r.provinceId;
-    } catch (_) {}
+    // 프론트엔드 로컬 매핑에서 즉시 조회하고 없을 때만 백엔드로 폴백
+    let pid = provinceIdAtPixel(x, y);
+    if (pid === null) {
+      try {
+        const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
+        if (r && r.ok) pid = r.provinceId;
+      } catch (_) {}
+    }
     if (pid === null || pid === undefined) {
       hint.textContent = '해당 픽셀에서 프로빈스 ID를 찾을 수 없습니다.';
       hint.classList.add('warn');
@@ -7401,7 +9291,7 @@ window.AdjMode = (function () {
     const [r0, g0, b0] = getPixel(x, y);
     const clickedRgb = [r0, g0, b0];
     // centroid 좌표 (영구 선 표시용은 centroid가 자연스럽지만, 임시 선은 클릭점 그대로)
-    const c = centroidsById ? centroidsById[pid] : null;
+    const c = (centroidsById && centroidsById[pid]) || state.supplyCentroids?.[pid] || null;
     const xy = c ? [c[0], c[1]] : [x, y];
 
     if (fromId === null) {
@@ -7482,10 +9372,8 @@ window.AdjMode = (function () {
       }
       updateStepStyles();
       updateAddBtn();
-      // 마스크 클리어
-      if (overlayCanvas && overlayCtx) {
-        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-      }
+      // 마스크 클리어 및 캔버스 백킹 서피스 해제
+      if (overlayCanvas) releaseCanvasSurface(overlayCanvas);
       // 인접 목록 즉시 갱신해서 영구 선 표시
       await refreshList();
       render();
@@ -7623,14 +9511,22 @@ window.AdjMode = (function () {
   }
 
   async function refreshSelectedProvinceRgbs(fId, tId) {
-    try {
-      const a = await window.pywebview.api.get_province_rgb(fId);
-      if (a && a.ok) fromRgb = a.rgb;
-    } catch (_) {}
-    try {
-      const b = await window.pywebview.api.get_province_rgb(tId);
-      if (b && b.ok) toRgb = b.rgb;
-    } catch (_) {}
+    const localFrom = state.provinceRgbById?.get(fId) || null;
+    const localTo = state.provinceRgbById?.get(tId) || null;
+    if (localFrom) fromRgb = localFrom;
+    else {
+      try {
+        const a = await window.pywebview.api.get_province_rgb(fId);
+        if (a && a.ok) fromRgb = a.rgb;
+      } catch (_) {}
+    }
+    if (localTo) toRgb = localTo;
+    else {
+      try {
+        const b = await window.pywebview.api.get_province_rgb(tId);
+        if (b && b.ok) toRgb = b.rgb;
+      } catch (_) {}
+    }
     repaintProvinceMask();
   }
 
@@ -7787,9 +9683,7 @@ window.AdjMode = (function () {
     updateHint();
     updateAddBtn();
     updateModeButtons();
-    if (overlayCanvas && overlayCtx) {
-      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    }
+    if (overlayCanvas) releaseCanvasSurface(overlayCanvas);
     if (listBody) {
       listBody.querySelectorAll('.adj-item.selected').forEach(el => el.classList.remove('selected'));
     }
@@ -7897,23 +9791,28 @@ window.AdjMode = (function () {
     if (current && names.includes(current)) ruleInput.value = current;
   }
 
+  function invalidateCentroids() {
+    centroidsById = null;
+  }
+
   // 인접 모드 진입: centroids 로드 + rule 목록 로드 + 영구 인접 목록 로드 → 영구 선 표시.
   async function enter() {
     cache();
-    if (!centroidsById) {
-      try {
-        const r = await window.pywebview.api.get_province_centroids();
-        if (r && r.ok) centroidsById = r.centroids || {};
-      } catch (_) {
-        centroidsById = {};
-      }
+    if (!centroidsById && state.supplyCentroids) {
+      centroidsById = state.supplyCentroids;
     }
-    await populateRuleOptions();
-    await refreshList();
+    const loadCentroids = !centroidsById
+      ? ensureSupplyCentroids(false).then(c => { centroidsById = c || {}; })
+      : Promise.resolve();
+    await Promise.all([
+      loadCentroids,
+      populateRuleOptions(),
+      refreshList(),
+    ]);
     render();
   }
 
   document.addEventListener('DOMContentLoaded', init);
 
-  return { handleClick, render, cancel, enter, repaintProvinceMask };
+  return { handleClick, render, cancel, enter, repaintProvinceMask, invalidateCentroids };
 })();

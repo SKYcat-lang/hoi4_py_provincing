@@ -9,37 +9,86 @@ NORMAL_MAP_DOWNSCALE = 2
 
 
 def _generate_full_resolution_normal(heightmap: np.ndarray) -> np.ndarray:
-    """Encode heightmap slopes as an RGB normal map at source resolution."""
-    heights = heightmap.astype(np.float32, copy=False) / 10.0
-    height, width = heights.shape
+    """Encode heightmap slopes as an RGB normal map at source resolution.
 
-    # HOI4 maps wrap around the east/west seam.
-    slope_x = (
-        np.roll(heights, -1, axis=1) - np.roll(heights, 1, axis=1)
-    ) * 0.5
-
-    slope_y = np.empty_like(heights)
-    slope_y[0] = heights[1] - heights[0]
-    slope_y[-1] = heights[-1] - heights[-2]
-    if height > 2:
-        slope_y[1:-1] = (heights[2:] - heights[:-2]) * 0.5
-
-    # Image X is east and image Y is south. For a surface z=h(x, north),
-    # the normal is (-dh/dx, -dh/dnorth, 1), hence +slope_y below.
-    normal_x = -slope_x
-    normal_y = slope_y
-    normal_z = np.ones_like(heights)
-    length = np.sqrt(
-        normal_x * normal_x + normal_y * normal_y + normal_z * normal_z
-    )
-    normal_x /= length
-    normal_y /= length
-    normal_z /= length
-
+    Processed in 256-row strips so float32 scratch buffers stay inside CPU L3
+    cache (~16 MiB total instead of ~350 MiB of full-frame temporaries).
+    """
+    height, width = heightmap.shape
     result = np.empty((height, width, 3), dtype=np.uint8)
-    result[..., 0] = np.rint((normal_x * 0.5 + 0.5) * 255.0).clip(0, 255)
-    result[..., 1] = np.rint((normal_y * 0.5 + 0.5) * 255.0).clip(0, 255)
-    result[..., 2] = np.rint((normal_z * 0.5 + 0.5) * 255.0).clip(0, 255)
+    chunk = 256
+    max_rows = min(chunk, height)
+
+    # Reusable float32 scratch buffers for one strip (+2 halo rows for h_buf)
+    h_buf = np.empty((max_rows + 2, width), dtype=np.float32)
+    nx_buf = np.empty((max_rows, width), dtype=np.float32)
+    ny_buf = np.empty((max_rows, width), dtype=np.float32)
+    len_buf = np.empty((max_rows, width), dtype=np.float32)
+    u8_buf = np.empty((max_rows, width), dtype=np.float32)
+
+    for y0 in range(0, height, chunk):
+        y1 = min(height, y0 + chunk)
+        rows = y1 - y0
+        top_src = y0 - 1 if y0 > 0 else 0
+        bot_src = y1 if y1 < height else height - 1
+
+        # Fill strip with 1-row north/south halo scaled by 1/10
+        h_view = h_buf[:rows + 2]
+        h_view[0] = heightmap[top_src]
+        h_view[1:rows + 1] = heightmap[y0:y1]
+        h_view[rows + 1] = heightmap[bot_src]
+        h_view *= 0.1
+
+        mid = h_view[1:rows + 1]
+        nx = nx_buf[:rows]
+        ny = ny_buf[:rows]
+        inv_len = len_buf[:rows]
+        tmp = u8_buf[:rows]
+
+        # East/west seam wraps around; normal_x = -slope_x = (west - east) * 0.5
+        if width > 2:
+            np.subtract(mid[:, :-2], mid[:, 2:], out=nx[:, 1:-1])
+            nx[:, 1:-1] *= 0.5
+        nx[:, 0] = (mid[:, -1] - mid[:, 1]) * 0.5
+        nx[:, -1] = (mid[:, -2] - mid[:, 0]) * 0.5
+
+        # South/north slope; boundary rows use one-sided difference
+        np.subtract(h_view[2:rows + 2], h_view[:rows], out=ny)
+        ny *= 0.5
+        if y0 == 0 and height >= 2:
+            ny[0] = h_view[2] - h_view[1]
+        if y1 == height and height >= 2:
+            ny[rows - 1] = h_view[rows] - h_view[rows - 1]
+
+        # inv_len = 1 / sqrt(nx^2 + ny^2 + 1)
+        np.multiply(nx, nx, out=inv_len)
+        np.multiply(ny, ny, out=tmp)
+        inv_len += tmp
+        inv_len += 1.0
+        np.sqrt(inv_len, out=inv_len)
+        np.divide(1.0, inv_len, out=inv_len)
+
+        # Encode R, G, B in [0, 255]
+        nx *= inv_len
+        nx *= 127.5
+        nx += 127.5
+        np.rint(nx, out=nx)
+        np.clip(nx, 0.0, 255.0, out=nx)
+        result[y0:y1, :, 0] = nx
+
+        ny *= inv_len
+        ny *= 127.5
+        ny += 127.5
+        np.rint(ny, out=ny)
+        np.clip(ny, 0.0, 255.0, out=ny)
+        result[y0:y1, :, 1] = ny
+
+        inv_len *= 127.5
+        inv_len += 127.5
+        np.rint(inv_len, out=inv_len)
+        np.clip(inv_len, 0.0, 255.0, out=inv_len)
+        result[y0:y1, :, 2] = inv_len
+
     return result
 
 

@@ -20,15 +20,24 @@ class BuildingMap:
         self.provinces = {province.id: province for province in provinces}
         self.assignments = dict(assignments)
         self.heightmap = heightmap
-        self.identifiers = np.zeros((self.height, self.width), dtype=np.int32)
-        colors = sorted(((p.r << 16 | p.g << 8 | p.b), p.id) for p in provinces)
-        palette = np.array([color for color, _ in colors] + [1 << 24], dtype=np.uint32)
-        province_ids = np.array([identifier for _, identifier in colors] + [0], dtype=np.int32)
-        for start in range(0, self.height, 128):
-            pixels = image[start:start + 128].astype(np.uint32)
-            packed = pixels[..., 0] << 16 | pixels[..., 1] << 8 | pixels[..., 2]
-            indices = np.searchsorted(palette, packed)
-            self.identifiers[start:start + 128] = np.where(palette[indices] == packed, province_ids[indices], 0)
+        lut = np.zeros(1 << 24, dtype=np.int32)
+        if provinces:
+            p_colors = np.fromiter(
+                ((p.r << 16) | (p.g << 8) | p.b for p in provinces),
+                dtype=np.int32,
+                count=len(provinces),
+            )
+            p_ids = np.fromiter((p.id for p in provinces), dtype=np.int32, count=len(provinces))
+            lut[p_colors] = p_ids
+            lut[0] = 0
+        packed = np.empty((self.height, self.width), dtype=np.int32)
+        packed[:] = image[..., 0]
+        packed <<= 8
+        packed |= image[..., 1]
+        packed <<= 8
+        packed |= image[..., 2]
+        self.identifiers = lut[packed]
+        del lut, packed
         self._pixel_cache = {}
         self._coast_cache = {}
         self._interior_cache = {}
