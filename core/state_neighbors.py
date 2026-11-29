@@ -24,6 +24,33 @@ def _packed_rgb(rgb: tuple[int, int, int]) -> int:
     return (int(rgb[0]) << 16) | (int(rgb[1]) << 8) | int(rgb[2])
 
 
+def _count_border_neighbours_in_roi(
+    roi_states: np.ndarray, target: int
+) -> Counter[int]:
+    counts: Counter[int] = Counter()
+    for first, second in (
+        (roi_states[:, :-1], roi_states[:, 1:]),
+        (roi_states[:-1, :], roi_states[1:, :]),
+    ):
+        t_first = first == target
+        t_second = second == target
+        if t_first.any():
+            nb1 = second[t_first]
+            nb1 = nb1[(nb1 > 0) & (nb1 != target)]
+            if nb1.size:
+                ids, edge_counts = np.unique(nb1, return_counts=True)
+                for sid, cnt in zip(ids.tolist(), edge_counts.tolist()):
+                    counts[int(sid)] += int(cnt)
+        if t_second.any():
+            nb2 = first[t_second]
+            nb2 = nb2[(nb2 > 0) & (nb2 != target)]
+            if nb2.size:
+                ids, edge_counts = np.unique(nb2, return_counts=True)
+                for sid, cnt in zip(ids.tolist(), edge_counts.tolist()):
+                    counts[int(sid)] += int(cnt)
+    return counts
+
+
 def rank_adjacent_states(
     provinces_arr: np.ndarray,
     provinces: list[Province],
@@ -36,39 +63,77 @@ def rank_adjacent_states(
     """Prefer pixel neighbours, then explicit connections, then nearby states."""
     if provinces_arr.ndim != 3 or provinces_arr.shape[2] < 3 or limit <= 0:
         return []
-    packed = (
-        provinces_arr[..., 0].astype(np.int32) << 16
-        | provinces_arr[..., 1].astype(np.int32) << 8
-        | provinces_arr[..., 2].astype(np.int32)
-    )
-    unique_colors, inverse = np.unique(packed, return_inverse=True)
-    province_id_by_color = {_packed_rgb(p.rgb): p.id for p in provinces}
-    state_by_unique = np.zeros(unique_colors.size, dtype=np.int32)
-    for index, color in enumerate(unique_colors.tolist()):
-        province_id = province_id_by_color.get(int(color))
-        if province_id is not None:
-            state_by_unique[index] = int(assignments.get(province_id, 0) or 0)
-    pixel_states = state_by_unique[inverse].reshape(packed.shape)
-    target = int(target_state_id)
-    counts: Counter[int] = Counter()
 
-    for first, second in (
-        (pixel_states[:, :-1], pixel_states[:, 1:]),
-        (pixel_states[:-1, :], pixel_states[1:, :]),
-    ):
-        mask = first != second
-        if not mask.any():
+    target = int(target_state_id)
+    rgb = provinces_arr[..., :3]
+    h, w = rgb.shape[:2]
+    if h == 0 or w == 0:
+        return []
+
+    state_by_color: dict[int, int] = {}
+    target_provs: list[Province] = []
+    max_state_id = 0
+    for p in provinces:
+        if p.r == 0 and p.g == 0 and p.b == 0:
             continue
-        first_values = first[mask]
-        second_values = second[mask]
-        neighbours = np.concatenate((
-            second_values[first_values == target],
-            first_values[second_values == target],
-        ))
-        neighbours = neighbours[(neighbours > 0) & (neighbours != target)]
-        if neighbours.size:
-            ids, edge_counts = np.unique(neighbours, return_counts=True)
-            counts.update({int(sid): int(count) for sid, count in zip(ids, edge_counts)})
+        sid = int(assignments.get(p.id, 0) or 0)
+        if sid > 0:
+            pk = (p.r << 16) | (p.g << 8) | p.b
+            state_by_color[pk] = sid
+            if sid > max_state_id:
+                max_state_id = sid
+            if sid == target:
+                target_provs.append(p)
+
+    counts: Counter[int] = Counter()
+    if target_provs:
+        r_lut = np.zeros(256, dtype=np.bool_)
+        g_lut = np.zeros(256, dtype=np.bool_)
+        b_lut = np.zeros(256, dtype=np.bool_)
+        target_packed_list: list[int] = []
+        for p in target_provs:
+            r_lut[p.r] = True
+            g_lut[p.g] = True
+            b_lut[p.b] = True
+            target_packed_list.append((p.r << 16) | (p.g << 8) | p.b)
+
+        cand_mask = r_lut[rgb[..., 0]]
+        cand_mask &= g_lut[rgb[..., 1]]
+        cand_mask &= b_lut[rgb[..., 2]]
+        cand_idx = np.flatnonzero(cand_mask)
+        del cand_mask
+
+        if cand_idx.size:
+            flat_rgb = rgb.reshape(-1, 3)
+            c_rgb = flat_rgb[cand_idx]
+            c_packed = (
+                (c_rgb[:, 0].astype(np.int32) << 16)
+                | (c_rgb[:, 1].astype(np.int32) << 8)
+                | c_rgb[:, 2].astype(np.int32)
+            )
+            t_arr = np.asarray(target_packed_list, dtype=np.int32)
+            exact_idx = cand_idx[np.isin(c_packed, t_arr)]
+            if exact_idx.size:
+                ys, xs = np.divmod(exact_idx, w)
+                y0 = max(0, int(ys.min()) - 1)
+                y1 = min(h, int(ys.max()) + 2)
+                x0 = max(0, int(xs.min()) - 1)
+                x1 = min(w, int(xs.max()) + 2)
+                roi = rgb[y0:y1, x0:x1]
+                roi_packed = (
+                    (roi[..., 0].astype(np.int32) << 16)
+                    | (roi[..., 1].astype(np.int32) << 8)
+                    | roi[..., 2].astype(np.int32)
+                )
+                u_cols, inv = np.unique(roi_packed, return_inverse=True)
+                state_by_u = np.fromiter(
+                    (state_by_color.get(int(c), 0) for c in u_cols.tolist()),
+                    dtype=np.int32,
+                    count=u_cols.size,
+                )
+                roi_states = state_by_u[inv].reshape(roi_packed.shape)
+                counts = _count_border_neighbours_in_roi(roi_states, target)
+
     ranked: list[StateNeighbour] = [
         StateNeighbour(state_id=sid, relation="border", shared_edges=count)
         for sid, count in sorted(
@@ -97,30 +162,58 @@ def rank_adjacent_states(
         ))
         selected.add(sid)
 
-    if len(ranked) < limit:
-        valid_mask = pixel_states > 0
-        if valid_mask.any():
-            y_coords, x_coords = np.nonzero(valid_mask)
-            visible_states = pixel_states[valid_mask]
-            state_ids, inverse = np.unique(visible_states, return_inverse=True)
-            pixel_counts = np.bincount(inverse)
-            center_x = np.bincount(inverse, weights=x_coords) / pixel_counts
-            center_y = np.bincount(inverse, weights=y_coords) / pixel_counts
-            target_indices = np.flatnonzero(state_ids == target)
-            if target_indices.size:
-                target_index = int(target_indices[0])
-                target_x = float(center_x[target_index])
-                target_y = float(center_y[target_index])
-                width = float(pixel_states.shape[1])
+    if len(ranked) < limit and target_provs and max_state_id > 0:
+        lut = np.zeros(1 << 24, dtype=np.int32)
+        if state_by_color:
+            c_keys = np.fromiter(state_by_color.keys(), dtype=np.int32, count=len(state_by_color))
+            c_vals = np.fromiter(state_by_color.values(), dtype=np.int32, count=len(state_by_color))
+            lut[c_keys] = c_vals
+        lut[0] = 0
+
+        packed = np.empty((h, w), dtype=np.int32)
+        packed[:] = rgb[..., 0]
+        packed <<= 8
+        packed |= rgb[..., 1]
+        packed <<= 8
+        packed |= rgb[..., 2]
+
+        starts = np.ones((h, w), dtype=bool)
+        if w > 1:
+            starts[:, 1:] = packed[:, 1:] != packed[:, :-1]
+        offsets = np.flatnonzero(starts)
+        lengths = np.diff(np.append(offsets, h * w))
+        rows, cols = np.divmod(offsets, w)
+        run_sids = lut[packed.ravel()[offsets]]
+        del lut, packed, starts
+
+        keep = run_sids > 0
+        if np.any(keep):
+            vsids = run_sids[keep]
+            vl = lengths[keep].astype(np.float64)
+            vr = rows[keep].astype(np.float64)
+            vc = cols[keep].astype(np.float64)
+            minlength = max_state_id + 1
+            pixel_counts = np.bincount(vsids, weights=vl, minlength=minlength)
+            if pixel_counts[target] > 0:
+                sum_x = np.bincount(
+                    vsids, weights=vl * vc + vl * (vl - 1.0) * 0.5, minlength=minlength
+                )
+                sum_y = np.bincount(vsids, weights=vl * vr, minlength=minlength)
+                present_sids = np.flatnonzero(pixel_counts > 0)
+                target_x = float(sum_x[target] / pixel_counts[target])
+                target_y = float(sum_y[target] / pixel_counts[target])
+                width_f = float(w)
                 nearby: list[tuple[float, int]] = []
-                for index, raw_state_id in enumerate(state_ids.tolist()):
-                    sid = int(raw_state_id)
+                for sid_int in present_sids.tolist():
+                    sid = int(sid_int)
                     if sid == target or sid in selected:
                         continue
-                    dx = abs(float(center_x[index]) - target_x)
-                    if width > 0:
-                        dx = min(dx, width - dx)
-                    dy = float(center_y[index]) - target_y
+                    cx = float(sum_x[sid] / pixel_counts[sid])
+                    cy = float(sum_y[sid] / pixel_counts[sid])
+                    dx = abs(cx - target_x)
+                    if width_f > 0:
+                        dx = min(dx, width_f - dx)
+                    dy = cy - target_y
                     nearby.append((math.hypot(dx, dy), sid))
                 for distance, sid in sorted(nearby, key=lambda item: (item[0], item[1])):
                     ranked.append(StateNeighbour(

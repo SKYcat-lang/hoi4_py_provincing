@@ -2773,6 +2773,9 @@ function ensureSelectionOverlayTexture(renderer) {
   renderer.width = state.width;
   renderer.height = state.height;
   renderer.maskReady = false;
+  renderer.maskBuffer = new Uint8Array(state.width * state.height);
+  renderer.prevSelectedPixels = new Uint32Array(0);
+  renderer.prevMaskBounds = null;
   selectionOverlayMaskDirty = true;
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -2789,16 +2792,77 @@ function ensureSelectionOverlayTexture(renderer) {
 function uploadSelectionOverlayMask(renderer) {
   ensureSelectionOverlayTexture(renderer);
   if (!selectionOverlayMaskDirty && renderer.maskReady) return;
-  const mask = new Uint8Array(state.width * state.height);
-  for (const pixel of state.provinceMoveSelectedPixels) mask[pixel] = 255;
+  const total = state.width * state.height;
+  if (!renderer.maskBuffer || renderer.maskBuffer.length !== total) {
+    renderer.maskBuffer = new Uint8Array(total);
+    renderer.prevSelectedPixels = new Uint32Array(0);
+    renderer.prevMaskBounds = null;
+    renderer.maskReady = false;
+  }
+  const mask = renderer.maskBuffer;
+  const prevPixels = renderer.prevSelectedPixels;
+  for (let i = 0; i < prevPixels.length; i++) {
+    mask[prevPixels[i]] = 0;
+  }
+  const curPixels = state.provinceMoveSelectedPixels;
+  for (let i = 0; i < curPixels.length; i++) {
+    mask[curPixels[i]] = 255;
+  }
   const { gl } = renderer;
   gl.bindTexture(gl.TEXTURE_2D, renderer.maskTexture);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(
-    gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
-    gl.RED, gl.UNSIGNED_BYTE, mask,
-  );
-  renderer.maskReady = true;
+
+  const curBounds = curPixels.length > 0 ? state.provinceMoveBounds : null;
+  let union = null;
+  if (renderer.maskReady) {
+    if (renderer.prevMaskBounds && curBounds) {
+      union = {
+        minX: Math.min(renderer.prevMaskBounds.minX, curBounds.minX),
+        minY: Math.min(renderer.prevMaskBounds.minY, curBounds.minY),
+        maxX: Math.max(renderer.prevMaskBounds.maxX, curBounds.maxX),
+        maxY: Math.max(renderer.prevMaskBounds.maxY, curBounds.maxY),
+      };
+    } else {
+      union = renderer.prevMaskBounds || curBounds;
+    }
+  }
+
+  if (!renderer.maskReady) {
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
+      gl.RED, gl.UNSIGNED_BYTE, mask,
+    );
+    renderer.maskReady = true;
+  } else if (union) {
+    const x0 = Math.max(0, union.minX);
+    const y0 = Math.max(0, union.minY);
+    const x1 = Math.min(state.width - 1, union.maxX);
+    const y1 = Math.min(state.height - 1, union.maxY);
+    const uw = x1 - x0 + 1;
+    const uh = y1 - y0 + 1;
+    if (uw * uh > total * 0.4) {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, 0, 0, state.width, state.height,
+        gl.RED, gl.UNSIGNED_BYTE, mask,
+      );
+    } else if (uw > 0 && uh > 0) {
+      const sub = new Uint8Array(uw * uh);
+      const mapWidth = state.width;
+      for (let row = 0; row < uh; row++) {
+        const srcStart = (y0 + row) * mapWidth + x0;
+        sub.set(mask.subarray(srcStart, srcStart + uw), row * uw);
+      }
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, x0, y0, uw, uh,
+        gl.RED, gl.UNSIGNED_BYTE, sub,
+      );
+    }
+  }
+
+  renderer.prevSelectedPixels = curPixels;
+  renderer.prevMaskBounds = curBounds
+    ? { minX: curBounds.minX, minY: curBounds.minY, maxX: curBounds.maxX, maxY: curBounds.maxY }
+    : null;
   selectionOverlayMaskDirty = false;
 }
 
@@ -3475,8 +3539,7 @@ function renderProvinceMoveSelection() {
   clearProvinceMoveCanvases();
   state.provinceMoveDrag = null;
   applyProvinceMoveCanvasTransform();
-  const colors = selectedProvincePackedColors();
-  if (!state.loaded || colors.size === 0) {
+  if (!state.loaded || state.provinceMoveSelectedIds.size === 0) {
     state.provinceMoveSelectedPixels = new Uint32Array(0);
     state.provinceMoveBounds = null;
     updateProvinceMoveReadout();
@@ -3484,25 +3547,57 @@ function renderProvinceMoveSelection() {
     return;
   }
 
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+  const boundsData = ensureProvincePixelBounds();
+  const selectedFlags = new Uint8Array(maxPid + 1);
+  const w = state.width;
+  const h = state.height;
+  let uMinX = w;
+  let uMinY = h;
+  let uMaxX = -1;
+  let uMaxY = -1;
+
+  for (const provinceId of state.provinceMoveSelectedIds) {
+    if (provinceId > 0 && provinceId <= maxPid) {
+      selectedFlags[provinceId] = 1;
+      const bOff = provinceId * 4;
+      const pMaxX = boundsData[bOff + 2];
+      if (pMaxX >= 0) {
+        if (boundsData[bOff] < uMinX) uMinX = boundsData[bOff];
+        if (boundsData[bOff + 1] < uMinY) uMinY = boundsData[bOff + 1];
+        if (pMaxX > uMaxX) uMaxX = pMaxX;
+        if (boundsData[bOff + 3] > uMaxY) uMaxY = boundsData[bOff + 3];
+      }
+    }
+  }
+
+  if (uMaxX < 0) {
+    state.provinceMoveSelectedPixels = new Uint32Array(0);
+    state.provinceMoveBounds = null;
+    updateProvinceMoveReadout();
+    markSelectionOverlayMaskDirty();
+    return;
+  }
+
+  const maxCap = (uMaxX - uMinX + 1) * (uMaxY - uMinY + 1);
+  const scratch = new Uint32Array(maxCap);
   let count = 0;
-  let minX = state.width;
-  let minY = state.height;
+  let minX = w;
+  let minY = h;
   let maxX = -1;
   let maxY = -1;
-  for (let pixel = 0, offset = 0; pixel < state.width * state.height; pixel++, offset += 4) {
-    const packed = (
-      (state.pixelBuf[offset] << 16) |
-      (state.pixelBuf[offset + 1] << 8) |
-      state.pixelBuf[offset + 2]
-    );
-    if (!colors.has(packed)) continue;
-    const x = pixel % state.width;
-    const y = Math.floor(pixel / state.width);
-    count++;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
+
+  for (let y = uMinY; y <= uMaxY; y++) {
+    const rowBase = y * w;
+    for (let x = uMinX; x <= uMaxX; x++) {
+      const pixel = rowBase + x;
+      if (!selectedFlags[pids[pixel]]) continue;
+      scratch[count++] = pixel;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
   }
 
   if (!count) {
@@ -3513,18 +3608,9 @@ function renderProvinceMoveSelection() {
     return;
   }
 
-  const selectedPixels = new Uint32Array(count);
-  let selectedIndex = 0;
-  for (let pixel = 0, offset = 0; pixel < state.width * state.height; pixel++, offset += 4) {
-    const packed = (
-      (state.pixelBuf[offset] << 16) |
-      (state.pixelBuf[offset + 1] << 8) |
-      state.pixelBuf[offset + 2]
-    );
-    if (!colors.has(packed)) continue;
-    selectedPixels[selectedIndex++] = pixel;
-  }
-  state.provinceMoveSelectedPixels = selectedPixels;
+  state.provinceMoveSelectedPixels = count === maxCap
+    ? scratch
+    : scratch.slice(0, count);
   state.provinceMoveBounds = { minX, minY, maxX, maxY };
   updateProvinceMoveReadout();
   markSelectionOverlayMaskDirty();
@@ -3532,27 +3618,35 @@ function renderProvinceMoveSelection() {
 
 function renderProvinceMoveDragPreview() {
   const bounds = state.provinceMoveBounds;
-  if (!bounds || !state.provinceMoveSelectedPixels.length) return;
+  const selected = state.provinceMoveSelectedPixels;
+  if (!bounds || !selected.length) return;
   ensureCanvasSize(provinceMoveCanvas);
   ensureCanvasSize(provinceMoveHoleCanvas);
   clearProvinceMoveCanvases();
-  const cropWidth = bounds.maxX - bounds.minX + 1;
-  const cropHeight = bounds.maxY - bounds.minY + 1;
+  const w = state.width;
+  const minX = bounds.minX;
+  const minY = bounds.minY;
+  const cropWidth = bounds.maxX - minX + 1;
+  const cropHeight = bounds.maxY - minY + 1;
   const moved = provinceMoveCtx.createImageData(cropWidth, cropHeight);
   const holes = provinceMoveHoleCtx.createImageData(cropWidth, cropHeight);
-  for (const pixel of state.provinceMoveSelectedPixels) {
-    const x = pixel % state.width;
-    const y = Math.floor(pixel / state.width);
+  const movedData = moved.data;
+  const holesData = holes.data;
+  const src = state.pixelBuf;
+  for (let i = 0; i < selected.length; i++) {
+    const pixel = selected[i];
+    const y = (pixel / w) | 0;
+    const x = pixel - y * w;
     const sourceOffset = pixel * 4;
-    const cropOffset = ((y - bounds.minY) * cropWidth + x - bounds.minX) * 4;
-    moved.data[cropOffset] = state.pixelBuf[sourceOffset];
-    moved.data[cropOffset + 1] = state.pixelBuf[sourceOffset + 1];
-    moved.data[cropOffset + 2] = state.pixelBuf[sourceOffset + 2];
-    moved.data[cropOffset + 3] = 255;
-    holes.data[cropOffset + 3] = 255;
+    const cropOffset = ((y - minY) * cropWidth + x - minX) * 4;
+    movedData[cropOffset] = src[sourceOffset];
+    movedData[cropOffset + 1] = src[sourceOffset + 1];
+    movedData[cropOffset + 2] = src[sourceOffset + 2];
+    movedData[cropOffset + 3] = 255;
+    holesData[cropOffset + 3] = 255;
   }
-  provinceMoveCtx.putImageData(moved, bounds.minX, bounds.minY);
-  provinceMoveHoleCtx.putImageData(holes, bounds.minX, bounds.minY);
+  provinceMoveCtx.putImageData(moved, minX, minY);
+  provinceMoveHoleCtx.putImageData(holes, minX, minY);
   applyProvinceMoveCanvasTransform();
   scheduleSelectionOverlayRender();
 }
@@ -4543,6 +4637,9 @@ async function scanXcrossingsNear(pixels) {
 function invalidatePixelProvinceIdBuffer() {
   state.pixelProvinceIds = null;
   state.pixelProvinceIdsDirty = true;
+  provinceBoundsData = null;
+  provinceBoundsRevision = -1;
+  provinceBoundsMaxPid = -1;
 }
 
 function ensurePixelProvinceIdBuffer() {
@@ -4735,6 +4832,192 @@ function refreshStateImageIfActive() {
     ctx.putImageData(state.stateImageData, 0, 0);
     state.mapCanvasBase.kind = 'state';
   }
+}
+
+let provinceBoundsData = null;
+let provinceBoundsRevision = -1;
+let provinceBoundsMaxPid = -1;
+
+function ensureProvincePixelBounds() {
+  const { pids, maxPid } = ensurePixelProvinceIdBuffer();
+  if (provinceBoundsData &&
+      provinceBoundsRevision === state.provincePixelsRevision &&
+      provinceBoundsMaxPid >= maxPid) {
+    return provinceBoundsData;
+  }
+  const w = state.width;
+  const h = state.height;
+  const data = new Int32Array((maxPid + 1) * 4);
+  for (let p = 0; p <= maxPid; p++) {
+    const off = p * 4;
+    data[off] = w;
+    data[off + 1] = h;
+    data[off + 2] = -1;
+    data[off + 3] = -1;
+  }
+  for (let y = 0; y < h; y++) {
+    const rowBase = y * w;
+    let x = 0;
+    while (x < w) {
+      const pid = pids[rowBase + x];
+      const startX = x;
+      x++;
+      while (x < w && pids[rowBase + x] === pid) x++;
+      if (pid > 0) {
+        const endX = x - 1;
+        const off = pid * 4;
+        if (startX < data[off]) data[off] = startX;
+        if (y < data[off + 1]) data[off + 1] = y;
+        if (endX > data[off + 2]) data[off + 2] = endX;
+        if (y > data[off + 3]) data[off + 3] = y;
+      }
+    }
+  }
+  provinceBoundsData = data;
+  provinceBoundsRevision = state.provincePixelsRevision;
+  provinceBoundsMaxPid = maxPid;
+  return data;
+}
+
+function getProvincePixelBounds(pid) {
+  if (!pid || pid <= 0) return null;
+  const data = ensureProvincePixelBounds();
+  const off = pid * 4;
+  if (off + 3 >= data.length || data[off + 2] < 0) return null;
+  return {
+    minX: data[off],
+    minY: data[off + 1],
+    maxX: data[off + 2],
+    maxY: data[off + 3],
+  };
+}
+
+function recolorProvinceInAreaImage(areaKind, pid) {
+  const isState = areaKind === 'state';
+  const img = isState ? state.stateImageData : state.regionImageData;
+  const isDirty = isState ? state.stateImageDirty : state.regionImageDirty;
+  if (isDirty || !img) {
+    if (isState) refreshStateImageIfActive();
+    else refreshRegionImageIfActive();
+    return;
+  }
+  const pBounds = getProvincePixelBounds(pid);
+  if (!pBounds) return;
+
+  const assignments = isState ? state.assignments : state.regionAssignments;
+  const areaById = isState ? state.stateById : state.regionById;
+  const selectedAreaId = isState ? state.selectedStateId : state.selectedRegionId;
+  const areaId = assignments.get(pid);
+
+  const DIM_ALPHA = 0.65;
+  const dimFactor = 1 - DIM_ALPHA;
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack32 = isLE
+    ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+    : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+
+  let color32 = pack32(0, 0, 0);
+  if (areaId !== undefined && areaId !== null) {
+    const area = areaById.get(areaId);
+    const base = area ? area.color : [128, 128, 128];
+    if (selectedAreaId !== null && areaId !== selectedAreaId) {
+      color32 = pack32(
+        Math.round(base[0] * dimFactor),
+        Math.round(base[1] * dimFactor),
+        Math.round(base[2] * dimFactor),
+      );
+    } else {
+      color32 = pack32(base[0], base[1], base[2]);
+    }
+  }
+
+  const { pids } = ensurePixelProvinceIdBuffer();
+  const w = state.width;
+  const dst = img.data;
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, w * state.height);
+    for (let y = pBounds.minY; y <= pBounds.maxY; y++) {
+      const rowBase = y * w;
+      for (let x = pBounds.minX; x <= pBounds.maxX; x++) {
+        const idx = rowBase + x;
+        if (pids[idx] === pid) dst32[idx] = color32;
+      }
+    }
+  } else {
+    for (let y = pBounds.minY; y <= pBounds.maxY; y++) {
+      const rowBase = y * w;
+      for (let x = pBounds.minX; x <= pBounds.maxX; x++) {
+        const idx = rowBase + x;
+        if (pids[idx] !== pid) continue;
+        const si = idx * 4;
+        if (isLE) {
+          dst[si] = color32 & 0xff;
+          dst[si + 1] = (color32 >>> 8) & 0xff;
+          dst[si + 2] = (color32 >>> 16) & 0xff;
+          dst[si + 3] = 255;
+        } else {
+          dst[si] = (color32 >>> 24) & 0xff;
+          dst[si + 1] = (color32 >>> 16) & 0xff;
+          dst[si + 2] = (color32 >>> 8) & 0xff;
+          dst[si + 3] = 255;
+        }
+      }
+    }
+  }
+
+  if (state.mode === areaKind) {
+    if (state.mapCanvasBase.kind === areaKind) {
+      ctx.putImageData(
+        img,
+        0,
+        0,
+        pBounds.minX,
+        pBounds.minY,
+        pBounds.maxX - pBounds.minX + 1,
+        pBounds.maxY - pBounds.minY + 1,
+      );
+    } else {
+      ctx.putImageData(img, 0, 0);
+      state.mapCanvasBase.kind = areaKind;
+    }
+  }
+}
+
+function markProvinceStateAssignmentDirty(pid) {
+  if (stateBorderColor32Cache && pid > 0 && pid < stateBorderColor32Cache.length) {
+    const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+    const pack32 = isLE
+      ? (r, g, b) => ((0xff000000 | (b << 16) | (g << 8) | r) >>> 0)
+      : (r, g, b) => (((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0);
+    const areaId = state.assignments.get(pid);
+    if (areaId === undefined || areaId === null) {
+      stateBorderColor32Cache[pid] = pack32(0, 0, 0);
+    } else {
+      const area = state.stateById.get(areaId);
+      const base = area ? area.color : [128, 128, 128];
+      stateBorderColor32Cache[pid] = pack32(base[0], base[1], base[2]);
+    }
+  } else {
+    invalidateStateBorderColorCache();
+  }
+  const pBounds = getProvincePixelBounds(pid);
+  if (pBounds) {
+    impassableOverlay.patchBounds(pBounds);
+  } else {
+    impassableOverlay.invalidate();
+  }
+  countryOverlay.invalidate();
+  state.stateBordersDirty = true;
+  state.stateBorderImageData = null;
+  if (!pBounds) {
+    state.stateBorderFullDirty = true;
+    state.stateBorderDirtyBounds = null;
+  } else if (!state.stateBorderFullDirty) {
+    state.stateBorderDirtyBounds = mergeBoundsInto(
+      state.stateBorderDirtyBounds, pBounds,
+    );
+  }
+  scheduleProvinceBorderRender();
 }
 
 function refreshRegionImageIfActive() {
@@ -5084,17 +5367,15 @@ function updateSelectedRegionLabel() {
 
 // ---------- 스테이트 모드 클릭 ----------
 async function handleStateModeClick(x, y, shiftKey) {
-  // 픽셀에서 province ID와 현재 state ID 조회
-  const r = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!r || !r.ok) {
-    setStatus(`조회 실패: ${r ? r.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const pid = r.provinceId;
-  const sid = r.stateId;
+  const pid = provinceIdAtPixel(x, y);
+  const sid = pid !== null ? (state.assignments.get(pid) ?? null) : null;
 
   if (!shiftKey) {
-    // 일반 클릭: 그 위치의 스테이트를 선택
+    const prevSelected = state.selectedStateId;
     if (sid === null || sid === undefined) {
       state.selectedStateId = null;
       setStatus(pid === null ? '클릭한 위치는 정의되지 않은 프로빈스입니다.' : '미할당 프로빈스입니다.');
@@ -5103,7 +5384,9 @@ async function handleStateModeClick(x, y, shiftKey) {
       setStatus(`스테이트 선택: id ${sid}`);
     }
     updateSelectedStateLabel();
-    refreshStateImageIfActive();
+    if (state.selectedStateId !== prevSelected || state.stateImageDirty || state.mapCanvasBase.kind !== 'state') {
+      refreshStateImageIfActive();
+    }
     loadSelectedStateProperties();
     return;
   }
@@ -5122,39 +5405,39 @@ async function handleStateModeClick(x, y, shiftKey) {
     return;
   }
 
-  // 호수/바다 보호 토글 적용
-  const rgbStr = (r.rgb || []).join(',');
-  if (state.protectLakes && state.lakeRgbSet.has(rgbStr)) {
+  const protectedKind = protectedProvinceKindAt(x, y);
+  if (protectedKind === 'lake') {
     setStatus('호수 보호 토글에 의해 차단됨 (해당 프로빈스는 호수)');
     return;
   }
-  if (state.protectSea && state.seaRgbSet.has(rgbStr)) {
+  if (protectedKind === 'sea') {
     setStatus('바다 보호 토글에 의해 차단됨 (해당 프로빈스는 바다)');
     return;
   }
 
-  const res = await window.pywebview.api.assign_province_to_state(pid, state.selectedStateId);
+  const targetStateId = state.selectedStateId;
+  const res = await window.pywebview.api.assign_province_to_state(pid, targetStateId);
   if (!res || !res.ok) {
     setStatus(`편입 실패: ${res ? res.error : 'unknown'}`);
     return;
   }
-  state.assignments.set(pid, state.selectedStateId);
-  markStateBordersDirty();
-  setStatus(`프로빈스 ${pid} → 스테이트 ${state.selectedStateId} 편입${res.previousStateId !== null && res.previousStateId !== undefined ? ` (이전: ${res.previousStateId})` : ''}`);
+  state.assignments.set(pid, targetStateId);
+  markProvinceStateAssignmentDirty(pid);
+  setStatus(`프로빈스 ${pid} → 스테이트 ${targetStateId} 편입${res.previousStateId !== null && res.previousStateId !== undefined ? ` (이전: ${res.previousStateId})` : ''}`);
   updateSelectedStateLabel();
-  refreshStateImageIfActive();
+  recolorProvinceInAreaImage('state', pid);
 }
 
 async function handleStrategicRegionModeClick(x, y, shiftKey) {
-  const result = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!result || !result.ok) {
-    setStatus(`조회 실패: ${result ? result.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const provinceId = result.provinceId;
-  const regionId = result.strategicRegionId;
+  const provinceId = provinceIdAtPixel(x, y);
+  const regionId = provinceId !== null ? (state.regionAssignments.get(provinceId) ?? null) : null;
 
   if (!shiftKey) {
+    const prevSelected = state.selectedRegionId;
     if (regionId === null || regionId === undefined) {
       state.selectedRegionId = null;
       setStatus(provinceId === null
@@ -5165,7 +5448,9 @@ async function handleStrategicRegionModeClick(x, y, shiftKey) {
       setStatus(`전략구역 선택: id ${regionId}`);
     }
     updateSelectedRegionLabel();
-    refreshRegionImageIfActive();
+    if (state.selectedRegionId !== prevSelected || state.regionImageDirty || state.mapCanvasBase.kind !== 'region') {
+      refreshRegionImageIfActive();
+    }
     return;
   }
 
@@ -5182,43 +5467,44 @@ async function handleStrategicRegionModeClick(x, y, shiftKey) {
     return;
   }
 
-  const rgbString = (result.rgb || []).join(',');
-  if (state.protectLakes && state.lakeRgbSet.has(rgbString)) {
+  const protectedKind = protectedProvinceKindAt(x, y);
+  if (protectedKind === 'lake') {
     setStatus('호수 보호 토글에 의해 차단됨 (해당 프로빈스는 호수)');
     return;
   }
-  if (state.protectSea && state.seaRgbSet.has(rgbString)) {
+  if (protectedKind === 'sea') {
     setStatus('바다 보호 토글에 의해 차단됨 (해당 프로빈스는 바다)');
     return;
   }
 
+  const targetRegionId = state.selectedRegionId;
   const response = await window.pywebview.api.assign_province_to_strategic_region(
-    provinceId, state.selectedRegionId,
+    provinceId, targetRegionId,
   );
   if (!response || !response.ok) {
     setStatus(`전략구역 편입 실패: ${response ? response.error : 'unknown'}`);
     return;
   }
-  state.regionAssignments.set(provinceId, state.selectedRegionId);
-  setStatus(`프로빈스 ${provinceId} → 전략구역 ${state.selectedRegionId} 편입`);
+  state.regionAssignments.set(provinceId, targetRegionId);
+  setStatus(`프로빈스 ${provinceId} → 전략구역 ${targetRegionId} 편입`);
   updateSelectedRegionLabel();
-  refreshRegionImageIfActive();
+  recolorProvinceInAreaImage('region', provinceId);
 }
 
 async function unassignAreaAtPixel(x, y, areaKind) {
-  const result = await window.pywebview.api.get_province_id_at_pixel(x, y);
-  if (!result || !result.ok) {
-    setStatus(`조회 실패: ${result ? result.error : 'unknown'}`);
+  if (x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    setStatus('조회 실패: 범위 밖');
     return;
   }
-  const provinceId = result.provinceId;
+  const provinceId = provinceIdAtPixel(x, y);
   if (provinceId === null || provinceId === undefined) {
     setStatus('정의되지 않은 프로빈스는 할당을 해제할 수 없습니다.');
     return;
   }
 
   if (areaKind === 'state') {
-    if (result.stateId === null || result.stateId === undefined) {
+    const prevStateId = state.assignments.get(provinceId);
+    if (prevStateId === null || prevStateId === undefined) {
       setStatus(`프로빈스 ${provinceId}는 이미 스테이트 미할당 상태입니다.`);
       return;
     }
@@ -5230,14 +5516,15 @@ async function unassignAreaAtPixel(x, y, areaKind) {
       return;
     }
     state.assignments.delete(provinceId);
-    markStateBordersDirty();
+    markProvinceStateAssignmentDirty(provinceId);
     updateSelectedStateLabel();
-    refreshStateImageIfActive();
-    setStatus(`프로빈스 ${provinceId}: 스테이트 ${result.stateId} 할당 해제`);
+    recolorProvinceInAreaImage('state', provinceId);
+    setStatus(`프로빈스 ${provinceId}: 스테이트 ${prevStateId} 할당 해제`);
     return;
   }
 
-  if (result.strategicRegionId === null || result.strategicRegionId === undefined) {
+  const prevRegionId = state.regionAssignments.get(provinceId);
+  if (prevRegionId === null || prevRegionId === undefined) {
     setStatus(`프로빈스 ${provinceId}는 이미 전략구역 미할당 상태입니다.`);
     return;
   }
@@ -5250,8 +5537,8 @@ async function unassignAreaAtPixel(x, y, areaKind) {
   }
   state.regionAssignments.delete(provinceId);
   updateSelectedRegionLabel();
-  refreshRegionImageIfActive();
-  setStatus(`프로빈스 ${provinceId}: 전략구역 ${result.strategicRegionId} 할당 해제`);
+  recolorProvinceInAreaImage('region', provinceId);
+  setStatus(`프로빈스 ${provinceId}: 전략구역 ${prevRegionId} 할당 해제`);
 }
 
 // ---------- 페인트통 ----------
