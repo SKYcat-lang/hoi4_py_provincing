@@ -99,56 +99,79 @@ def move_scalar_selection(
     dx: int,
     dy: int,
     empty_value: int | np.ndarray = 0,
+    empty_lookup=None,
 ) -> dict:
     """Move selected pixels in a 2-D 8-bit layer and clear their source."""
     if layer.ndim != 2:
         raise ValueError("이동 대상은 2차원 8비트 맵이어야 합니다.")
     height, width = layer.shape
+    total = width * height
     offset_x = int(dx)
     offset_y = int(dy)
-    if isinstance(empty_value, np.ndarray):
+    if empty_lookup is not None:
+        empty_values = None
+        empty = 0
+    elif isinstance(empty_value, np.ndarray):
         if empty_value.shape != layer.shape:
             raise ValueError("빈 배경값 배열과 이동 대상의 크기가 다릅니다.")
         empty_values = empty_value.reshape(-1)
+        empty = 0
     else:
         empty = max(0, min(255, int(empty_value)))
         empty_values = None
-    selected = sorted({int(pixel) for pixel in pixel_indices})
-    if not selected:
+
+    raw_indices = np.asarray(list(pixel_indices), dtype=np.int64)
+    if raw_indices.size == 0:
         return {"changedPixels": [], "selectedPixels": []}
+    selected_arr = np.unique(raw_indices)
+    if int(selected_arr[0]) < 0 or int(selected_arr[-1]) >= total:
+        raise ValueError("올가미 선택 픽셀이 맵 범위를 벗어났습니다.")
 
-    source_values: list[int] = []
-    destinations: list[int] = []
-    for pixel in selected:
-        if not 0 <= pixel < width * height:
-            raise ValueError("올가미 선택 픽셀이 맵 범위를 벗어났습니다.")
-        x = pixel % width
-        y = pixel // width
-        destination_x = x + offset_x
-        destination_y = y + offset_y
-        if not (0 <= destination_x < width and 0 <= destination_y < height):
-            raise ValueError("올가미 이동 결과가 맵 범위를 벗어납니다.")
-        source_values.append(int(layer[y, x]))
-        destinations.append(destination_y * width + destination_x)
+    ys, xs = np.divmod(selected_arr, width)
+    dst_xs = xs + offset_x
+    dst_ys = ys + offset_y
+    if (
+        int(dst_xs.min()) < 0
+        or int(dst_ys.min()) < 0
+        or int(dst_xs.max()) >= width
+        or int(dst_ys.max()) >= height
+    ):
+        raise ValueError("올가미 이동 결과가 맵 범위를 벗어납니다.")
 
-    desired: dict[int, int] = {
-        pixel: int(empty_values[pixel]) if empty_values is not None else empty
-        for pixel in selected
-    }
-    for destination, value in zip(destinations, source_values):
-        desired[destination] = value
-
-    changed: list[list[int]] = []
     flat = layer.reshape(-1)
-    for pixel, value in sorted(desired.items()):
-        old_value = int(flat[pixel])
-        if old_value == value:
-            continue
-        flat[pixel] = value
-        changed.append([pixel % width, pixel // width, old_value, value])
+    source_vals = flat[selected_arr].copy()
+    dest_arr = dst_ys * width + dst_xs
+
+    if empty_lookup is not None:
+        clear_vals = np.asarray(empty_lookup(selected_arr), dtype=np.uint8)
+    elif empty_values is not None:
+        clear_vals = empty_values[selected_arr].astype(np.uint8, copy=True)
+    else:
+        clear_vals = empty
+
+    affected = np.unique(np.concatenate((selected_arr, dest_arr)))
+    old_affected = flat[affected].copy()
+
+    flat[selected_arr] = clear_vals
+    flat[dest_arr] = source_vals
+
+    new_affected = flat[affected]
+    diff = old_affected != new_affected
+    changed: list[list[int]] = []
+    if np.any(diff):
+        c_idx = affected[diff]
+        c_old = old_affected[diff].tolist()
+        c_new = new_affected[diff].tolist()
+        c_ys, c_xs = np.divmod(c_idx, width)
+        xs_l = c_xs.tolist()
+        ys_l = c_ys.tolist()
+        changed = [
+            [xs_l[i], ys_l[i], int(c_old[i]), int(c_new[i])]
+            for i in range(len(xs_l))
+        ]
     return {
         "changedPixels": changed,
-        "selectedPixels": destinations,
+        "selectedPixels": dest_arr.tolist(),
     }
 
 

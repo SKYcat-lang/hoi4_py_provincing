@@ -392,8 +392,12 @@ function applyManualProvinceRgb() {
       : `수동 RGB 선택: ${rgbToHex(rgb).toUpperCase()} · 기존 프로빈스 ID ${provinceId} 색`,
   );
 }
+let terrainPaletteButtons = [];
+let activeTerrainPaletteBtn = null;
+
 function terrainPaletteEntry(index = state.currentTerrainIndex) {
-  return state.terrainPalette.find(entry => entry.index === index) || null;
+  return state.terrainPalette[index] ||
+    state.terrainPalette.find(entry => entry.index === index) || null;
 }
 function updateTerrainPaletteLabel() {
   const entry = terrainPaletteEntry();
@@ -402,19 +406,23 @@ function updateTerrainPaletteLabel() {
   if (!entry) {
     if (swatch) swatch.style.background = 'transparent';
     if (label) label.textContent = '-';
+    if (activeTerrainPaletteBtn) {
+      activeTerrainPaletteBtn.classList.remove('active');
+      activeTerrainPaletteBtn = null;
+    }
     return;
   }
   if (swatch) swatch.style.background = rgbToHex(entry.rgb);
   if (label) {
     label.textContent = `#${entry.index} ${entry.name || '이름 없음'} · ${rgbToHex(entry.rgb).toUpperCase()}`;
   }
-  document.querySelectorAll('.terrain-palette-item.active').forEach(item => {
-    item.classList.remove('active');
-  });
-  const active = document.querySelector(
-    `.terrain-palette-item[data-terrain-index="${entry.index}"]`,
-  );
-  if (active) active.classList.add('active');
+  const nextActive = terrainPaletteButtons[entry.index] ||
+    document.querySelector(`.terrain-palette-item[data-terrain-index="${entry.index}"]`);
+  if (activeTerrainPaletteBtn && activeTerrainPaletteBtn !== nextActive) {
+    activeTerrainPaletteBtn.classList.remove('active');
+  }
+  if (nextActive) nextActive.classList.add('active');
+  activeTerrainPaletteBtn = nextActive || null;
 }
 
 function selectTerrainIndex(index, announce = true) {
@@ -433,6 +441,9 @@ function renderTerrainPaletteGrid() {
   const grid = $('#terrain-palette-grid');
   if (!grid) return;
   grid.replaceChildren();
+  terrainPaletteButtons = [];
+  activeTerrainPaletteBtn = null;
+  const frag = document.createDocumentFragment();
   for (const entry of state.terrainPalette) {
     const item = document.createElement('button');
     item.type = 'button';
@@ -450,8 +461,10 @@ function renderTerrainPaletteGrid() {
     name.className = 'palette-name';
     name.textContent = entry.name || '이름 없음';
     item.append(chip, index, name);
-    grid.appendChild(item);
+    terrainPaletteButtons[entry.index] = item;
+    frag.appendChild(item);
   }
+  grid.appendChild(frag);
   updateTerrainPaletteLabel();
 }
 
@@ -668,6 +681,13 @@ function setRiverDisplayPixel(offset, index) {
   }
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function packRgba32(r, g, b, a = 255) {
+  return IS_LITTLE_ENDIAN
+    ? (((a << 24) | (b << 16) | (g << 8) | r) >>> 0)
+    : (((r << 24) | (g << 16) | (b << 8) | a) >>> 0);
+}
+
 function ensureRiversFullImageData() {
   if (!state.riversEditable || !state.riversIndexBuf) return null;
   if (state.riversFullImageData &&
@@ -678,19 +698,25 @@ function ensureRiversFullImageData() {
   const fullImageData = ctx.createImageData(state.width, state.height);
   const dst = fullImageData.data;
   const indices = state.riversIndexBuf;
-  const lut = new Uint8Array(256 * 3);
+  const total = indices.length;
+  const lut32 = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     const c = state.riversPalette[i] || RIVER_COLORS.get(i) || [0, 0, 0];
-    lut[i * 3] = c[0];
-    lut[i * 3 + 1] = c[1];
-    lut[i * 3 + 2] = c[2];
+    lut32[i] = packRgba32(c[0], c[1], c[2], 255);
   }
-  for (let idx = 0, off = 0; idx < indices.length; idx++, off += 4) {
-    const base = indices[idx] * 3;
-    dst[off] = lut[base];
-    dst[off + 1] = lut[base + 1];
-    dst[off + 2] = lut[base + 2];
-    dst[off + 3] = 255;
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let idx = 0; idx < total; idx++) {
+      dst32[idx] = lut32[indices[idx]];
+    }
+  } else {
+    for (let idx = 0, off = 0; idx < total; idx++, off += 4) {
+      const c = state.riversPalette[indices[idx]] || RIVER_COLORS.get(indices[idx]) || [0, 0, 0];
+      dst[off] = c[0];
+      dst[off + 1] = c[1];
+      dst[off + 2] = c[2];
+      dst[off + 3] = 255;
+    }
   }
   state.riversFullImageData = fullImageData;
   state.riversFullPixelBuf = dst;
@@ -717,16 +743,32 @@ async function loadRiversEditorData(indexDataUrl, palette = []) {
   const source = indexCtx.getImageData(0, 0, state.width, state.height).data;
   indexCanvas.width = 1;
   indexCanvas.height = 1;
-  const indices = new Uint8Array(state.width * state.height);
+  const total = state.width * state.height;
+  const indices = new Uint8Array(total);
   const imageData = ctx.createImageData(state.width, state.height);
   state.riversImageData = imageData;
-  state.riversPixelBuf = imageData.data;
-  for (let rgbaOffset = 0, indexOffset = 0;
-       rgbaOffset < source.length;
-       rgbaOffset += 4, indexOffset++) {
-    const index = source[rgbaOffset];
-    indices[indexOffset] = index;
-    setRiverDisplayPixel(rgbaOffset, index);
+  const dst = imageData.data;
+  state.riversPixelBuf = dst;
+  const overlayLut32 = new Uint32Array(256);
+  for (let i = 0; i <= 11; i++) {
+    const c = RIVER_COLORS.get(i) || palette[i] || [0, 0, 0];
+    overlayLut32[i] = packRgba32(c[0], c[1], c[2], 255);
+  }
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let idx = 0, rgbaOffset = 0; idx < total; idx++, rgbaOffset += 4) {
+      const rIdx = source[rgbaOffset];
+      indices[idx] = rIdx;
+      if (rIdx <= 11) dst32[idx] = overlayLut32[rIdx];
+    }
+  } else {
+    for (let rgbaOffset = 0, indexOffset = 0;
+         rgbaOffset < source.length;
+         rgbaOffset += 4, indexOffset++) {
+      const index = source[rgbaOffset];
+      indices[indexOffset] = index;
+      setRiverDisplayPixel(rgbaOffset, index);
+    }
   }
   state.riversIndexBuf = indices;
 }
@@ -1632,6 +1674,13 @@ function heightmapHueRgb(value) {
 const HEIGHTMAP_HUE_LUT = Array.from(
   { length: 256 }, (_, value) => heightmapHueRgb(value),
 );
+const HEIGHTMAP_HUE_LUT32 = new Uint32Array(256);
+const HEIGHTMAP_GRAY_LUT32 = new Uint32Array(256);
+for (let v = 0; v < 256; v++) {
+  const hc = HEIGHTMAP_HUE_LUT[v];
+  HEIGHTMAP_HUE_LUT32[v] = packRgba32(hc[0], hc[1], hc[2], 255);
+  HEIGHTMAP_GRAY_LUT32[v] = packRgba32(v, v, v, 255);
+}
 
 function setHeightmapDisplayPixel(offset, value) {
   if (state.heightmapHueDisplay) {
@@ -1650,8 +1699,21 @@ function setHeightmapDisplayPixel(offset, value) {
 function refreshHeightmapDisplay() {
   if (!state.heightmapImageData || !state.heightmapPixelBuf ||
       !state.heightmapValueBuf) return;
-  for (let index = 0; index < state.heightmapValueBuf.length; index++) {
-    setHeightmapDisplayPixel(index * 4, state.heightmapValueBuf[index]);
+  const vals = state.heightmapValueBuf;
+  const dst = state.heightmapPixelBuf;
+  const total = vals.length;
+  const lut32 = state.heightmapHueDisplay
+    ? HEIGHTMAP_HUE_LUT32
+    : HEIGHTMAP_GRAY_LUT32;
+  if (dst.byteOffset % 4 === 0) {
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, total);
+    for (let index = 0; index < total; index++) {
+      dst32[index] = lut32[vals[index]];
+    }
+  } else {
+    for (let index = 0; index < total; index++) {
+      setHeightmapDisplayPixel(index * 4, vals[index]);
+    }
   }
   resetDirtyRect(dirtyRects.heightmap);
   if (heightmapLayerCanvas.width === state.width &&

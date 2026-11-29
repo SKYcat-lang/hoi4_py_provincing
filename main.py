@@ -1101,26 +1101,36 @@ class Api(BuildingApi):
             return {"ok": False, "error": "provinces.bmp가 로드되지 않았습니다."}
         assert self.rivers_arr is not None
 
-        rgb = self.provinces_arr[..., :3]
-        packed = (
-            (rgb[..., 0].astype(np.uint32) << 16)
-            | (rgb[..., 1].astype(np.uint32) << 8)
-            | rgb[..., 2].astype(np.uint32)
-        )
-        water_keys = np.fromiter(
-            (
-                (province.r << 16) | (province.g << 8) | province.b
-                for province in self.provinces
-                if province.type in {"sea", "lake"}
-            ),
-            dtype=np.uint32,
-        )
-        background = np.full(self.rivers_arr.shape, 255, dtype=np.uint8)
-        if water_keys.size:
-            background[np.isin(packed, water_keys)] = 254
+        self._ensure_province_index()
+        water_rgbs = self._lake_sea_rgbs
+        flat_prov = self.provinces_arr[..., :3].reshape(-1, 3)
+
+        def _river_bg_lookup(sel_indices: np.ndarray) -> np.ndarray:
+            out = np.full(sel_indices.size, 255, dtype=np.uint8)
+            if not water_rgbs or sel_indices.size == 0:
+                return out
+            sel_rgb = flat_prov[sel_indices]
+            if sel_indices.size < 64:
+                for idx_i, c in enumerate(sel_rgb.tolist()):
+                    if (int(c[0]), int(c[1]), int(c[2])) in water_rgbs:
+                        out[idx_i] = 254
+                return out
+            sel_packed = (
+                (sel_rgb[:, 0].astype(np.int32) << 16)
+                | (sel_rgb[:, 1].astype(np.int32) << 8)
+                | sel_rgb[:, 2].astype(np.int32)
+            )
+            water_keys = np.fromiter(
+                ((r << 16) | (g << 8) | b for r, g, b in water_rgbs),
+                dtype=np.int32,
+                count=len(water_rgbs),
+            )
+            out[np.isin(sel_packed, water_keys)] = 254
+            return out
+
         try:
             result = move_scalar_selection(
-                self.rivers_arr, pixel_indices, dx, dy, background
+                self.rivers_arr, pixel_indices, dx, dy, empty_lookup=_river_bg_lookup
             )
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
