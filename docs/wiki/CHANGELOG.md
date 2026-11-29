@@ -74,3 +74,37 @@
 * 초기 로드 시 무조건 `5632×2048`로 잡던 비활성 보조 2D 캔버스 9장(`overlay`, `heightmap`, `terrain`, `rivers`, `supplySelection`, `provinceMove`, `provinceMoveHole`, `supportLasso`, 조건부 `protect`)을 비활성/토글 해제 상태에서는 `1×1`로 유지하고 활성화 시에만 확장.
 * `heightmapImageData`, `riversFullImageData`, `supplySelectionImageData`를 해당 편집 모드 진입 시에만 생성 후 이탈 시 해제하며, WebGL 스테이트 경계 텍스처 지연 생성(`-59 MB` VRAM) 및 `state.stateBorderImageData` 참조 누수(`44 MB` RAM) 수정.
 * **측정 결과**: 초기 2D 캔버스 VRAM **`440.0 MB → 44.0 MB` (`-90.0%`, 보호 활성 시 `88.0 MB`로 `-80.0%`)**, 초기 JS RGBA 버퍼 RAM **`264.0 MB → 132.0 MB` (`-50.0%`)**.
+
+## `b0be6bb` — Perf(Infra): 12개 전 모드 실브라우저 + 실백엔드 인터랙션 벤치마크 스위트 구축
+* `tests/perf_interaction_server.py` + `tests/perf_interaction_suite.cjs`: Headless Edge WebSocket CDP + 실제 `main.Api()`를 연결해 `5632×2048` 맵에서 실시간 브러시 프레임 타임, `mouseup` 블로킹, Undo/Redo, 팬/줌, 12개 전 모드 70개 지표를 일괄 계측하는 환경 구축.
+
+## `5228d7a` — Perf(E18): 4대 페인트 레이어 더티 렉트 업로드 및 국가 색상 부분 합성
+* `province`, `terrain`, `heightmap`, `rivers` 브러시 스트로크에 더티 바운딩 박스 `putImageData` 7인자 부분 업로드를 도입하고 `riversLayerCtx`에 `{ willReadFrequently: true }` 추가.
+* `CountryOverlay.drawProvinceBase`가 더티 사각형만 합성·업로드하도록 개선하고 `ensureProvinceBaseOnCanvas()` 리비전 추적으로 불필요한 `44 MiB` 플러시 생략.
+* **측정 결과**: 프로빈스 브러시 스텝 `8.47 ms → 0.43 ms` (**`19.7배`**), 국가 색상 활성 브러시 스텝 `36.15 ms → 0.44~0.63 ms` (**`57~82배`**), 지형 스텝 `6.24 ms → 0.02 ms` (**`312배`**), 강 스텝 `14.55 ms → 0.01~0.02 ms` (**`727~1,455배`**).
+
+## `ded17fe` — Perf(E19): 제로 할당 브러시 핫루프 및 뷰포트 팬/줌 가속
+* 수역 보호 판정을 24비트 비트셋(`lakeRgbBits`, `seaRgbBits`)으로 전환하고 높이맵·강 원본 버퍼를 `Int16Array` 스탬프 배열로 교체.
+* `ResizeObserver` 기반 뷰포트 좌표 캐시 및 `<g id="marker-pan-group">` 변환으로 마커 표시 중 팬 DOM 재조립 제거.
+* **측정 결과**: 128px 높이맵 대형 브러시 `7.32 ms → 0.30~0.32 ms` (**`23~24배`**), 마커 표시 중 팬 `7.57 ms → 0.02 ms` (**`378배`**).
+
+## `d4da2f5` — Perf(E20): 스트로크 종료 WebGL 경계·통행불가 패치·배치 Undo/Redo 최적화
+* `uploadStateBorderPixels` 서브 사각형 업로드, `zoom >= 1.25` 밉맵 지연, GLSL 내부 픽셀 거리 컷오프 적용.
+* `ImpassableOverlay.patchBounds` 부분 패치 큐, 단일 IPC `apply_province_changes` 배치 Undo/Redo, `Api._ensure_province_index()` $O(1)$ 조회 적용.
+* **측정 결과**: 분할 Undo `131.8 ms → 13.6~15.0 ms` (**`8.8~9.7배`**), 프로빈스 Redo `91.2 ms → 21.3~35.9 ms` (**`2.5~4.3배`**), 스포이드 `17.1 ms → 3.0~3.9 ms` (**`4.4~5.7배`**), 프로빈스 흡수 삭제 `94.2 ms → 45.2~48.3 ms` (**`2.0배`**).
+
+## `4085512` — Perf(E21): 스테이트·전략구역·분할·이동 인터랙션 최적화
+* `rank_adjacent_states` 로컬 ROI 수평 런 스캔, `ensureProvincePixelBounds()` 프로빈스 바운딩 박스 캐시, 스테이트/전략구역 클릭 시 단일 프로빈스 부분 리컬러, 이동 모드 R8 선택 마스크 서브 사각형 업로드 도입.
+* **측정 결과**: 스테이트 히스토리 열기 `756.2 ms → 167.1~177.8 ms` (**`4.3~4.5배`**), 스테이트 우클릭 해제 `138.7 ms → 20.0~24.5 ms` (**`5.7~6.9배`**), 이동 프로빈스 선택 `195.2 ms → 45.0~54.4 ms` (**`3.6~4.3배`**), 이동 드래그 확정 `273.4 ms → 63.3~64.6 ms` (**`4.2~4.3배`**).
+
+## `5db1d12` — Perf(E22): 지형·높이맵·강 보조 에디터 최적화
+* `move_scalar_selection` 선택 픽셀 한정 `empty_lookup` 벡터화로 강 올가미 이동 시 전체 맵 수역 패킹 제거, 높이맵/강 디스플레이 32비트 `Uint32Array(256)` LUT 도입, 지형 팔레트 버튼 $O(1)$ 활성 전환.
+* **측정 결과**: 강 올가미 이동 `290.8 ms → 20.9~23.6 ms` (**`12.3~13.9배`**), 높이맵 색상 토글 `88.1 ms → 19.0~20.6 ms` (**`4.3~4.6배`**), 강 탭 진입 `77.6 ms → 44.3~46.9 ms`.
+
+## `8024820` — Perf(E23): 보급망·인접·건물 탭 레이어 분리 및 ROI 검증 최적화
+* `#supply-svg` 4계층 분리, 미오프셋 철도 레벨 라벨 CSS `--supply-inv-zoom` 스케일링, 빈 보급 선택 캔버스 지연 할당(`-88 MiB`), 소수 프로빈스 보급망 검증 ROI 스캔, `AdjMode` 로컬 조회 및 서브 사각형 마스크, `BuildingView.updateSelection` 바운딩 박스 부분 업로드 적용.
+* **측정 결과**: 철도 편집 선택 `580.6 ms → 11.7~12.4 ms` (**`46.8~49.6배`**), 건물 스테이트 클릭 `103.0 ms → 2.7~2.9 ms` (**`35.5~38.1배`**), 보급망 줌 스텝 `121.78 ms → 6.06~6.27 ms` (**`19.4~20.1배`**), 인접 프로빈스 쌍 클릭 `137.2 ms → 7.3~8.4 ms` (**`16.3~18.8배`**), 보급망 탭 콜드 진입 `1,240.8 ms → 310.7~329.1 ms` (**`3.8~4.0배`**).
+
+## `f401fc8` — Perf(E24): 통행불가 오버레이 워커 직렬화 경량화 및 서브 사각형 업로드
+* `ImpassableOverlay.schedule()`에서 수만 개 `Map`/`Set` 및 전체 스테이트 객체를 구조화 복제하는 대신 통행 불가 RGB만 `Uint32Array`로 사전 추출해 전달하고, 통행 불가 스테이트가 없는 맵은 워커 호출 자체를 즉시 생략하며 결과 바운딩 박스만 부분 업로드.
+* **측정 결과**: 통합 브라우저 맵 열기 E2E `1,508.3 ms → 1,316.3~1,407.4 ms` 단축 및 워커 직렬화 메인 스레드 부하 제거.
