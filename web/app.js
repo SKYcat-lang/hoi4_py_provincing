@@ -136,6 +136,45 @@ const state = {
   supportLassoBounds: null,
   supportLassoDrawing: false,
   supportLassoDrag: null,
+  provincePixelsRevision: 0,
+  mapCanvasBase: {
+    kind: null,
+    revision: -1,
+    countryColors: false,
+    countryFillRev: -1,
+  },
+};
+
+function createDirtyRect() {
+  return { minX: 0x7fffffff, minY: 0x7fffffff, maxX: -1, maxY: -1 };
+}
+function resetDirtyRect(d) {
+  d.minX = 0x7fffffff;
+  d.minY = 0x7fffffff;
+  d.maxX = -1;
+  d.maxY = -1;
+}
+function markDirtyPixel(d, x, y) {
+  if (x < d.minX) d.minX = x;
+  if (y < d.minY) d.minY = y;
+  if (x > d.maxX) d.maxX = x;
+  if (y > d.maxY) d.maxY = y;
+}
+function consumeDirtyRect(d, maxW, maxH) {
+  if (d.maxX < d.minX || d.maxY < d.minY) return null;
+  const x = Math.max(0, d.minX);
+  const y = Math.max(0, d.minY);
+  const x1 = Math.min(maxW - 1, d.maxX);
+  const y1 = Math.min(maxH - 1, d.maxY);
+  resetDirtyRect(d);
+  if (x1 < x || y1 < y) return null;
+  return { x, y, w: x1 - x + 1, h: y1 - y + 1 };
+}
+const dirtyRects = {
+  province: createDirtyRect(),
+  terrain: createDirtyRect(),
+  heightmap: createDirtyRect(),
+  rivers: createDirtyRect(),
 };
 
 const canvas = $('#map-canvas');
@@ -151,7 +190,7 @@ protectCtx.imageSmoothingEnabled = false;
 
 // 레이어 캔버스 (rivers, terrain)
 const riversLayerCanvas = $('#rivers-layer-canvas');
-const riversLayerCtx = riversLayerCanvas.getContext('2d');
+const riversLayerCtx = riversLayerCanvas.getContext('2d', { willReadFrequently: true });
 riversLayerCtx.imageSmoothingEnabled = false;
 
 const terrainLayerCanvas = $('#terrain-layer-canvas');
@@ -1431,6 +1470,8 @@ function setPixelRaw(x, y, r, g, b) {
   buf[i + 1] = g;
   buf[i + 2] = b;
   buf[i + 3] = 255;
+  markDirtyPixel(dirtyRects.province, x, y);
+  state.provincePixelsRevision++;
   if (state.pixelProvinceIds && !state.pixelProvinceIdsDirty) {
     const pid = (r === 0 && g === 0 && b === 0)
       ? 0
@@ -1461,6 +1502,7 @@ function setTerrainPixelRaw(x, y, terrainIndex) {
   state.terrainPixelBuf[offset + 2] = entry.rgb[2];
   state.terrainPixelBuf[offset + 3] = 255;
   state.terrainIndexBuf[y * state.width + x] = terrainIndex;
+  markDirtyPixel(dirtyRects.terrain, x, y);
 }
 
 function getHeightmapValue(x, y) {
@@ -1517,7 +1559,10 @@ function setHeightmapPixelRaw(x, y, value) {
   const index = y * state.width + x;
   const offset = index * 4;
   state.heightmapValueBuf[index] = value;
-  if (state.heightmapPixelBuf) setHeightmapDisplayPixel(offset, value);
+  if (state.heightmapPixelBuf) {
+    setHeightmapDisplayPixel(offset, value);
+    markDirtyPixel(dirtyRects.heightmap, x, y);
+  }
 }
 
 function getRiverIndex(x, y) {
@@ -1544,6 +1589,7 @@ function setRiverPixelRaw(x, y, index) {
   const offset = bufferIndex * 4;
   state.riversIndexBuf[bufferIndex] = index;
   setRiverDisplayPixel(offset, index);
+  markDirtyPixel(dirtyRects.rivers, x, y);
 }
 
 function paintPixel(x, y) {
@@ -1711,10 +1757,55 @@ function paintRiverOrthogonalLine(x0, y0, x1, y1) {
   }
 }
 
+function activeCountryFillRevision() {
+  const checked = Boolean($('#layer-country-colors-toggle')?.checked);
+  return checked && countryOverlay.fillRevision === countryOverlay.revision
+    ? countryOverlay.fillRevision
+    : -1;
+}
+
+function recordProvinceCanvasState() {
+  state.mapCanvasBase.kind = 'province';
+  state.mapCanvasBase.revision = state.provincePixelsRevision;
+  state.mapCanvasBase.countryFillRev = activeCountryFillRevision();
+  if (buildingEditor?.view?.models?.terrain) {
+    buildingEditor.view.models.terrain.dirty = true;
+  }
+}
+
 function flushCanvas() {
-  // 변경된 영역만 다시 그릴 수도 있지만, 5632×2048은 transform과 함께 전체
-  // putImageData도 빠른 편이라(약 30ms) 일단 단순화한다.
-  countryOverlay.drawProvinceBase(ctx, state.imageData);
+  if (!state.imageData) return;
+  resetDirtyRect(dirtyRects.province);
+  countryOverlay.drawProvinceBase(ctx, state.imageData, null);
+  recordProvinceCanvasState();
+}
+
+function flushCanvasDirty() {
+  if (!state.imageData) return;
+  if (state.mapCanvasBase.kind !== 'province' ||
+      state.mapCanvasBase.countryFillRev !== activeCountryFillRevision()) {
+    flushCanvas();
+    return;
+  }
+  const rect = consumeDirtyRect(dirtyRects.province, state.width, state.height);
+  if (!rect) return;
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    countryOverlay.drawProvinceBase(ctx, state.imageData, null);
+  } else {
+    countryOverlay.drawProvinceBase(ctx, state.imageData, rect);
+  }
+  recordProvinceCanvasState();
+}
+
+function ensureProvinceBaseOnCanvas() {
+  if (!state.imageData) return;
+  if (state.mapCanvasBase.kind === 'province' &&
+      state.mapCanvasBase.revision === state.provincePixelsRevision &&
+      dirtyRects.province.maxX < dirtyRects.province.minX &&
+      state.mapCanvasBase.countryFillRev === activeCountryFillRevision()) {
+    return;
+  }
+  flushCanvas();
 }
 
 function refreshMapBase() {
@@ -1722,15 +1813,18 @@ function refreshMapBase() {
   if (state.mode === 'state') {
     ensureStateImageData();
     ctx.putImageData(state.stateImageData, 0, 0);
+    state.mapCanvasBase.kind = 'state';
   } else if (state.mode === 'region') {
     ensureRegionImageData();
     ctx.putImageData(state.regionImageData, 0, 0);
+    state.mapCanvasBase.kind = 'region';
   } else {
     flushCanvas();
   }
 }
 
 function flushTerrainCanvas() {
+  resetDirtyRect(dirtyRects.terrain);
   if (state.terrainImageData &&
       terrainLayerCanvas.width === state.width &&
       terrainLayerCanvas.height === state.height) {
@@ -1738,7 +1832,24 @@ function flushTerrainCanvas() {
   }
 }
 
+function flushTerrainCanvasDirty() {
+  const rect = consumeDirtyRect(dirtyRects.terrain, state.width, state.height);
+  if (!rect || !state.terrainImageData ||
+      terrainLayerCanvas.width !== state.width ||
+      terrainLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    terrainLayerCtx.putImageData(state.terrainImageData, 0, 0);
+  } else {
+    terrainLayerCtx.putImageData(
+      state.terrainImageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
+  }
+}
+
 function flushHeightmapCanvas() {
+  resetDirtyRect(dirtyRects.heightmap);
   if (state.heightmapImageData &&
       heightmapLayerCanvas.width === state.width &&
       heightmapLayerCanvas.height === state.height) {
@@ -1746,7 +1857,24 @@ function flushHeightmapCanvas() {
   }
 }
 
+function flushHeightmapCanvasDirty() {
+  const rect = consumeDirtyRect(dirtyRects.heightmap, state.width, state.height);
+  if (!rect || !state.heightmapImageData ||
+      heightmapLayerCanvas.width !== state.width ||
+      heightmapLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    heightmapLayerCtx.putImageData(state.heightmapImageData, 0, 0);
+  } else {
+    heightmapLayerCtx.putImageData(
+      state.heightmapImageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
+  }
+}
+
 function flushRiversCanvas() {
+  resetDirtyRect(dirtyRects.rivers);
   const full = state.mode === 'rivers';
   const imageData = full ? ensureRiversFullImageData() : state.riversImageData;
   if (imageData &&
@@ -1754,6 +1882,29 @@ function flushRiversCanvas() {
       riversLayerCanvas.height === state.height) {
     riversLayerCtx.putImageData(imageData, 0, 0);
     state.riversDisplayMode = full ? 'full' : 'overlay';
+  }
+}
+
+function flushRiversCanvasDirty() {
+  const full = state.mode === 'rivers';
+  const expectedMode = full ? 'full' : 'overlay';
+  if (state.riversDisplayMode !== expectedMode) {
+    flushRiversCanvas();
+    return;
+  }
+  const rect = consumeDirtyRect(dirtyRects.rivers, state.width, state.height);
+  const imageData = full ? ensureRiversFullImageData() : state.riversImageData;
+  if (!rect || !imageData ||
+      riversLayerCanvas.width !== state.width ||
+      riversLayerCanvas.height !== state.height) {
+    return;
+  }
+  if (rect.w * rect.h > state.width * state.height * 0.5) {
+    riversLayerCtx.putImageData(imageData, 0, 0);
+  } else {
+    riversLayerCtx.putImageData(
+      imageData, 0, 0, rect.x, rect.y, rect.w, rect.h,
+    );
   }
 }
 
@@ -3431,9 +3582,9 @@ async function finishSupportLassoDrag() {
     else if (mode === 'heightmap') setHeightmapPixelRaw(x, y, newValue);
     else setRiverPixelRaw(x, y, newValue);
   }
-  if (mode === 'terrain') flushTerrainCanvas();
-  else if (mode === 'heightmap') flushHeightmapCanvas();
-  else flushRiversCanvas();
+  if (mode === 'terrain') flushTerrainCanvasDirty();
+  else if (mode === 'heightmap') flushHeightmapCanvasDirty();
+  else flushRiversCanvasDirty();
   if (oldChanges.length) {
     state.undoStack.push({ kind: mode, changes: oldChanges });
     state.redoStack = [];
@@ -3588,49 +3739,51 @@ function setMode(name) {
     if (name === 'state') {
       ensureStateImageData();
       ctx.putImageData(state.stateImageData, 0, 0);
+      state.mapCanvasBase.kind = 'state';
       canvas.style.cursor = 'pointer';
       updateSelectedStateLabel();
       loadSelectedStateProperties();
     } else if (name === 'region') {
       ensureRegionImageData();
       ctx.putImageData(state.regionImageData, 0, 0);
+      state.mapCanvasBase.kind = 'region';
       canvas.style.cursor = 'pointer';
       updateSelectedRegionLabel();
     } else if (name === 'move') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'pointer';
       renderProvinceMoveSelection();
     } else if (name === 'split') {
       // 분할 모드는 프로빈스 BMP를 그대로 보여줌 (편집은 브러시 안 함)
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'adjacency') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'crosshair';
     } else if (name === 'terrain') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'lasso' ? 'crosshair' : 'crosshair');
       updateTerrainPaletteLabel();
     } else if (name === 'heightmap') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill'
         ? 'cell' : (state.tool === 'coast' ? 'pointer' : 'crosshair');
       updateHeightmapBrushReadout();
     } else if (name === 'rivers') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     } else if (name === 'supply') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'pointer';
       ensureSupplyCentroids();
       renderSupplyOverlay();
       refreshSupplyWarnings();
     } else if (name === 'reference') {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = 'default';
     } else {
-      flushCanvas();
+      ensureProvinceBaseOnCanvas();
       canvas.style.cursor = state.tool === 'fill' ? 'cell' : 'crosshair';
     }
   }
@@ -4277,6 +4430,7 @@ function refreshStateImageIfActive() {
   if (state.mode === 'state') {
     ensureStateImageData();
     ctx.putImageData(state.stateImageData, 0, 0);
+    state.mapCanvasBase.kind = 'state';
   }
 }
 
@@ -4285,6 +4439,7 @@ function refreshRegionImageIfActive() {
   if (state.mode === 'region') {
     ensureRegionImageData();
     ctx.putImageData(state.regionImageData, 0, 0);
+    state.mapCanvasBase.kind = 'region';
   }
 }
 
@@ -4824,7 +4979,7 @@ async function performFloodFill(x, y) {
   for (const [px, py /*, oldR, oldG, oldB*/] of changes) {
     setPixelRaw(px, py, nr, ng, nb);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   state.stateImageDirty = true;
 
@@ -4861,7 +5016,7 @@ async function performTerrainFloodFill(x, y) {
   for (const [px, py] of changes) {
     setTerrainPixelRaw(px, py, state.currentTerrainIndex);
   }
-  flushTerrainCanvas();
+  flushTerrainCanvasDirty();
   state.undoStack.push({ kind: 'terrain', changes });
   state.redoStack = [];
   updateUndoButtons();
@@ -4898,7 +5053,7 @@ async function performHeightmapProvinceFill(x, y) {
     return;
   }
   for (const [px, py] of changes) setHeightmapPixelRaw(px, py, target);
-  flushHeightmapCanvas();
+  flushHeightmapCanvasDirty();
   markWorldNormalStale();
   state.undoStack.push({ kind: 'heightmap', changes });
   state.redoStack = [];
@@ -4939,7 +5094,7 @@ async function performHeightmapCoastSmooth(x, y) {
     for (const [px, py, , newValue] of changes) {
       setHeightmapPixelRaw(px, py, newValue);
     }
-    flushHeightmapCanvas();
+    flushHeightmapCanvasDirty();
     markWorldNormalStale();
     state.undoStack.push({
       kind: 'heightmap',
@@ -4979,7 +5134,7 @@ async function performRiversProvinceFill(x, y) {
     return;
   }
   for (const [px, py] of changes) setRiverPixelRaw(px, py, target);
-  flushRiversCanvas();
+  flushRiversCanvasDirty();
   state.undoStack.push({ kind: 'rivers', changes });
   state.redoStack = [];
   updateUndoButtons();
@@ -5083,7 +5238,7 @@ async function finishProvinceMoveDrag() {
     state.protectOverlayDirty = true;
     state.supplyCentroids = null;
     state.supplySelectionKey = '';
-    flushCanvas();
+    flushCanvasDirty();
     markProvinceBordersDirty(changes);
     victoryPointOverlay.reloadIfActive();
   }
@@ -5167,7 +5322,7 @@ function onMouseDown(e) {
       state.lastPaintX = x + 0.5;
       state.lastPaintY = y + 0.5;
       paintHeightmapBrush(x + 0.5, y + 0.5);
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       return;
     }
     if (state.mode === 'rivers') {
@@ -5186,7 +5341,7 @@ function onMouseDown(e) {
       state.lastPaintX = x;
       state.lastPaintY = y;
       paintRiverPixel(x, y);
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       return;
     }
     if (state.mode === 'supply') {
@@ -5219,7 +5374,7 @@ function onMouseDown(e) {
           ? getTerrainIndex(x, y) : null
       );
       paintTerrainPixel(x, y);
-      flushTerrainCanvas();
+      flushTerrainCanvasDirty();
       return;
     }
 
@@ -5246,7 +5401,7 @@ function onMouseDown(e) {
     }
 
     paintPixel(x, y);
-    flushCanvas();
+    flushCanvasDirty();
   } else if (e.button === 2) {
     state.supplyRightRailIndex = null;
     // 우클릭: 시작 시점에는 아직 스포이드인지 팬인지 모른다.
@@ -5349,10 +5504,10 @@ function onMouseMove(e) {
     }
     state.lastPaintX = state.activeStrokeKind === 'heightmap' ? px + 0.5 : px;
     state.lastPaintY = state.activeStrokeKind === 'heightmap' ? py + 0.5 : py;
-    if (state.activeStrokeKind === 'heightmap') flushHeightmapCanvas();
-    else if (state.activeStrokeKind === 'rivers') flushRiversCanvas();
-    else if (state.activeStrokeKind === 'terrain') flushTerrainCanvas();
-    else flushCanvas();
+    if (state.activeStrokeKind === 'heightmap') flushHeightmapCanvasDirty();
+    else if (state.activeStrokeKind === 'rivers') flushRiversCanvasDirty();
+    else if (state.activeStrokeKind === 'terrain') flushTerrainCanvasDirty();
+    else flushCanvasDirty();
   }
 }
 
@@ -5694,7 +5849,7 @@ async function deleteProvinceUnderCursor() {
   for (const c of changes) {
     setPixelRaw(c[0], c[1], c[5], c[6], c[7]);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   // Undo 스택 등록 (changes = [x,y,oR,oG,oB,nR,nG,nB] → 표준 5-튜플로 압축)
   state.undoStack.push({
@@ -5885,11 +6040,11 @@ async function undo() {
     }
     state.redoStack.push({ kind: stroke.kind, changes: redoChanges });
     if (stroke.kind === 'heightmap') {
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       markWorldNormalStale();
       syncHeightmapChangesToBackend(stroke.changes);
     } else {
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       syncRiversChangesToBackend(stroke.changes);
     }
     updateUndoButtons();
@@ -5902,7 +6057,7 @@ async function undo() {
       setTerrainPixelRaw(x, y, terrainIndex);
     }
     state.redoStack.push({ kind: 'terrain', changes: redoChanges });
-    flushTerrainCanvas();
+    flushTerrainCanvasDirty();
     syncTerrainChangesToBackend(stroke.changes);
     updateUndoButtons();
     return;
@@ -5916,7 +6071,7 @@ async function undo() {
   const provinceHistoryKind = stroke.kind === 'province_move'
     ? 'province_move' : 'province';
   state.redoStack.push({ kind: provinceHistoryKind, changes: redoChanges });
-  flushCanvas();
+  flushCanvasDirty();
   await syncPixelGroupToBackend(stroke.changes);
   state.stateImageDirty = true;
   state.regionImageDirty = true;
@@ -6077,11 +6232,11 @@ async function redo() {
     }
     state.undoStack.push({ kind: stroke.kind, changes: undoChanges });
     if (stroke.kind === 'heightmap') {
-      flushHeightmapCanvas();
+      flushHeightmapCanvasDirty();
       markWorldNormalStale();
       syncHeightmapChangesToBackend(stroke.changes);
     } else {
-      flushRiversCanvas();
+      flushRiversCanvasDirty();
       syncRiversChangesToBackend(stroke.changes);
     }
     updateUndoButtons();
@@ -6094,7 +6249,7 @@ async function redo() {
       setTerrainPixelRaw(x, y, terrainIndex);
     }
     state.undoStack.push({ kind: 'terrain', changes: undoChanges });
-    flushTerrainCanvas();
+    flushTerrainCanvasDirty();
     syncTerrainChangesToBackend(stroke.changes);
     updateUndoButtons();
     return;
@@ -6108,7 +6263,7 @@ async function redo() {
   const provinceHistoryKind = stroke.kind === 'province_move'
     ? 'province_move' : 'province';
   state.undoStack.push({ kind: provinceHistoryKind, changes: undoChanges });
-  flushCanvas();
+  flushCanvasDirty();
   await syncPixelGroupToBackend(stroke.changes);
   state.stateImageDirty = true;
   state.regionImageDirty = true;
@@ -6429,6 +6584,18 @@ async function applyLoadedMap(result) {
   }
   state.imageData = ctx.getImageData(0, 0, state.width, state.height);
   state.pixelBuf = state.imageData.data;
+  resetDirtyRect(dirtyRects.province);
+  resetDirtyRect(dirtyRects.terrain);
+  resetDirtyRect(dirtyRects.heightmap);
+  resetDirtyRect(dirtyRects.rivers);
+  state.provincePixelsRevision++;
+  if (provincesImage && activeCountryFillRevision() === -1) {
+    recordProvinceCanvasState();
+  } else {
+    state.mapCanvasBase.kind = null;
+    state.mapCanvasBase.revision = -1;
+    state.mapCanvasBase.countryFillRev = -1;
+  }
   invalidatePixelProvinceIdBuffer();
   renderSupplyOverlay();
 
@@ -6536,7 +6703,7 @@ async function runAutoSplit() {
   for (const c of changes) {
     setPixelRaw(c[0], c[1], c[5], c[6], c[7]);
   }
-  flushCanvas();
+  flushCanvasDirty();
   markProvinceBordersDirty(changes);
   state.stateImageDirty = true;
 
@@ -6819,9 +6986,11 @@ async function onSaveConfirm() {
     if (state.mode === 'state') {
       ensureStateImageData();
       ctx.putImageData(state.stateImageData, 0, 0);
+      state.mapCanvasBase.kind = 'state';
     } else if (state.mode === 'region') {
       ensureRegionImageData();
       ctx.putImageData(state.regionImageData, 0, 0);
+      state.mapCanvasBase.kind = 'region';
     }
     updateSelectedStateLabel();
     updateSelectedRegionLabel();

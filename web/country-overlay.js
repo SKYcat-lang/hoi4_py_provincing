@@ -32,15 +32,37 @@ class CountryOverlay {
 
   invalidate() { this.revision++; }
 
-  drawProvinceBase(context, imageData) {
+  drawProvinceBase(context, imageData, dirtyRect = null) {
     if (!document.querySelector('#layer-country-colors-toggle').checked || this.fillRevision !== this.revision) {
-      context.putImageData(imageData, 0, 0);
+      if (dirtyRect) {
+        context.putImageData(
+          imageData, 0, 0, dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h,
+        );
+      } else {
+        context.putImageData(imageData, 0, 0);
+      }
       return;
     }
     // Compose the base display, never the identity pixels used for picking/saving.
     // Edits made since the worker snapshot take precedence immediately, even mid-stroke.
     const currentPixels = new Uint32Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.length / 4);
     const displayPixels = new Uint32Array(this.displayImage.data.buffer);
+    if (dirtyRect) {
+      const mapW = imageData.width || this.displayImage.width || this.getMapState().width;
+      const yEnd = dirtyRect.y + dirtyRect.h;
+      for (let row = dirtyRect.y; row < yEnd; row++) {
+        let pixel = row * mapW + dirtyRect.x;
+        const rowEnd = pixel + dirtyRect.w;
+        for (; pixel < rowEnd; pixel++) {
+          displayPixels[pixel] = currentPixels[pixel] === this.sourcePixels[pixel] && this.fillPixels[pixel]
+            ? this.fillPixels[pixel] : currentPixels[pixel];
+        }
+      }
+      context.putImageData(
+        this.displayImage, 0, 0, dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h,
+      );
+      return;
+    }
     for (let pixel = 0; pixel < currentPixels.length; pixel++) {
       displayPixels[pixel] = currentPixels[pixel] === this.sourcePixels[pixel] && this.fillPixels[pixel]
         ? this.fillPixels[pixel] : currentPixels[pixel];
