@@ -120,7 +120,7 @@ const state = {
   provinceBordersDirty: true,
   provinceBorderDirtyBounds: null,
   provinceBorderRgb: [255, 255, 255],
-  stateBorderRgb: [56, 200, 255],
+  stateBorderRgb: [255, 255, 255],
   countryBorderRgb: [255, 255, 0],
   referenceLayers: [],
   nextReferenceLayerId: 1,
@@ -2264,7 +2264,7 @@ function renderProvinceBorders(renderer) {
     lineWidth,
   );
   const stateWidthInput = $('#layer-state-border-width');
-  const stateLineWidth = Math.max(0.1, Number(stateWidthInput?.value) || 1.1);
+  const stateLineWidth = Math.max(0.1, Number(stateWidthInput?.value) || 2.5);
   gl.uniform1f(
     gl.getUniformLocation(renderer.screenProgram, 'u_state_line_width'),
     stateLineWidth,
@@ -2284,7 +2284,7 @@ function renderProvinceBorders(renderer) {
     provColor[1] / 255,
     provColor[2] / 255,
   );
-  const stColor = state.stateBorderRgb || [56, 200, 255];
+  const stColor = state.stateBorderRgb || [255, 255, 255];
   gl.uniform3f(
     gl.getUniformLocation(renderer.screenProgram, 'u_state_color'),
     stColor[0] / 255,
@@ -7134,7 +7134,7 @@ window.addEventListener('pywebviewready', () => {
   const stateBorderWidth = $('#layer-state-border-width');
   const stateBorderWidthReadout = $('#layer-state-border-width-readout');
   stateBorderWidth.addEventListener('input', () => {
-    const width = Math.max(0.1, Number(stateBorderWidth.value) || 1.1);
+    const width = Math.max(0.1, Number(stateBorderWidth.value) || 2.5);
     stateBorderWidthReadout.textContent = `${width.toFixed(2)}px`;
     scheduleProvinceBorderRender();
   });
@@ -7165,7 +7165,7 @@ window.addEventListener('pywebviewready', () => {
       {
         kind: 'state',
         stateKey: 'stateBorderRgb',
-        defaultRgb: [56, 200, 255],
+        defaultRgb: [255, 255, 255],
         dotSelector: '.state-border-color',
         onChange: () => scheduleProvinceBorderRender(),
       },
@@ -7179,13 +7179,13 @@ window.addEventListener('pywebviewready', () => {
     ];
     const presets = [
       [255, 255, 255],
-      [56, 200, 255],
       [255, 255, 0],
-      [255, 79, 163],
-      [74, 222, 128],
-      [255, 138, 61],
-      [255, 77, 79],
-      [167, 139, 250],
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 255, 255],
+      [56, 200, 255],
+      [255, 0, 255],
+      [255, 128, 0],
     ];
 
     function hsvToRgb(h, s, v) {
